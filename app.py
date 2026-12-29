@@ -58,7 +58,7 @@ VIEW_LEDGER = "台帳"
 
 st.set_page_config(page_title="スクラップブックダッシュボード", page_icon=":material/bookmarks:", layout="wide", initial_sidebar_state="collapsed")
 
-# 画面は「しおりの壁」: 上の表紙にフォルダのしおりを下げ、下に記事を4列で敷き詰める。
+# 画面は「しおりの壁」: 上の表紙にフォルダのしおりを並べ、下に記事を4列で敷き詰める。
 # 配色はスマホアプリ(ABScrapbook の values/colors.xml・values-night/colors.xml)にそろえている。
 # 選択中を示すのは橙の塗り(sel)だけにし、ほかの用途に使わない。
 PALETTE = {
@@ -182,30 +182,26 @@ html, body, .stApp, [data-testid="stMain"] { background: var(--ground) !importan
 .st-key-theme_mode [role="radiogroup"] { background: var(--cover-field); }
 :is(.st-key-theme_mode, .st-key-sort_order, .st-key-view_mode) [data-baseweb="radio"] { flex: 1; height: 30px; padding: 0 10px; border-radius: 6px; justify-content: center; align-items: center; }
 
-.st-key-cover_tabs { padding: 0 24px; flex: none !important; height: 70px !important; overflow: visible !important; position: relative; z-index: 11; }
+/* スマホアプリと同じ、横に寝かせたリボン。右端がV字に切れ込む。長さは名前に合わせ、入りきらなければ折り返す。 */
+.st-key-cover_tabs { padding: 0 24px 14px; flex: none !important; height: auto !important; position: relative; z-index: 11; }
 .st-key-cover_tabs :is([data-testid="stElementContainer"], .stRadio) { width: 100% !important; }
-.st-key-cover_tabs [role="radiogroup"] {
-  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 7px; height: 84px; align-items: start; width: 100%;
-}
+.st-key-cover_tabs [role="radiogroup"] { display: flex; flex-wrap: wrap; gap: 9px 6px; width: 100%; }
 .st-key-cover_tabs [data-baseweb="radio"] {
-  height: 64px; padding: 0 2px; border-radius: 7px 7px 0 0; background: var(--cover-field);
-  display: flex; align-items: center; justify-content: center; text-align: center;
+  height: 32px; padding: 0 24px 0 12px; border-radius: 4px 0 0 4px; background: var(--cover-field);
+  display: flex; align-items: center; clip-path: polygon(0 0, 100% 0, calc(100% - 11.5px) 50%, 100% 100%, 0 100%);
 }
-.st-key-cover_tabs [data-baseweb="radio"] p { font-size: 12px; line-height: 1.25; white-space: normal; word-break: keep-all; overflow-wrap: anywhere; }
-.st-key-cover_tabs [data-baseweb="radio"] strong { display: block; font-size: 17px; line-height: 1.3; }
-/* 選択中の1枚だけ、表紙の下へ長く垂れて先が割れる。 */
-.st-key-cover_tabs [data-baseweb="radio"]:has(input:checked) {
-  height: 84px; padding-bottom: 14px; clip-path: polygon(0 0, 100% 0, 100% 100%, 50% calc(100% - 13px), 0 100%);
-}
+.st-key-cover_tabs [data-baseweb="radio"] p { display: flex; align-items: baseline; gap: 7px; font-size: 14px; font-weight: 600; }
+/* 件数は名前の後ろに小さく出す。 */
+.st-key-cover_tabs [data-baseweb="radio"] strong { order: 1; font-size: 12px; font-weight: 600; }
 
 /* ==== 記事をしおりへドラッグして移動する(DRAG_JSがクラスを付け外しする) ==== */
 .st-key-drag_move { position: absolute !important; width: 1px !important; height: 1px; overflow: hidden; clip-path: inset(50%); }
 /* 一覧を下まで送っていても落とせるよう、ドラッグ中だけしおりの段を上に固定する。 */
-.sb-dragging [data-testid="stLayoutWrapper"]:has(> .st-key-cover_tabs) { position: sticky; top: 60px; z-index: 30; }
+.sb-dragging [data-testid="stLayoutWrapper"]:has(> .st-key-cover_tabs) { position: sticky; top: 64px; z-index: 30; }
 .sb-dragging .st-key-cover_tabs { box-shadow: var(--shadow); }
 .sb-dragging .st-key-cover_tabs [data-baseweb="radio"] * { pointer-events: none; }
 .sb-dragging .st-key-cover_tabs [data-baseweb="radio"]:not(.sb-droppable) { opacity: .45; }
-.st-key-cover_tabs [data-baseweb="radio"].sb-over { background: var(--cream) !important; color: var(--on-cream) !important; height: 76px; }
+.st-key-cover_tabs [data-baseweb="radio"].sb-over { background: var(--cream) !important; color: var(--on-cream) !important; }
 .sb-dragged { opacity: .4; }
 /* ドラッグ中にポインタへ付いてくる小さな札。ブラウザが絵として写し取るので、画面の外に置く。 */
 .sb-ghost { position: fixed; top: -200px; left: 0; padding: 24px 0 0 12px; pointer-events: none; }
@@ -222,7 +218,7 @@ html, body, .stApp, [data-testid="stMain"] { background: var(--ground) !importan
 /* ==== 絞り込みの帯 ==== */
 [data-testid="stElementContainer"]:has(.sb-list-top) { height: 0; }
 [data-testid="stLayoutWrapper"]:has(> .st-key-bar) { position: sticky; top: 60px; z-index: 10; }
-.st-key-bar { background: var(--ground); padding: 22px 24px 8px; gap: 8px !important; align-items: center !important; flex-wrap: nowrap !important; }
+.st-key-bar { background: var(--ground); padding: 14px 24px 8px; gap: 8px !important; align-items: center !important; flex-wrap: nowrap !important; }
 .st-key-bar > * { flex: none !important; width: auto !important; }
 .st-key-bar > :first-child { margin-right: auto; }
 .st-key-bar > .st-key-selected_tags { width: 190px !important; }
@@ -321,8 +317,10 @@ html, body, .stApp, [data-testid="stMain"] { background: var(--ground) !importan
 @media (max-width: 1200px) {
   .st-key-wall { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .st-key-bar { flex-wrap: wrap !important; }
-  .st-key-cover_tabs [role="radiogroup"] { gap: 4px; }
-  .st-key-cover_tabs [data-baseweb="radio"] p { font-size: 11px; }
+  .st-key-cover_tabs [role="radiogroup"] { gap: 8px 5px; }
+  .st-key-cover_tabs [data-baseweb="radio"] { padding: 0 19px 0 9px; }
+  .st-key-cover_tabs [data-baseweb="radio"] p { font-size: 13px; gap: 5px; }
+  .st-key-cover_tabs [data-baseweb="radio"] strong { font-size: 11px; }
 }
 @media (min-width: 701px) and (max-width: 1200px) {
   .st-key-bar > [data-testid="stLayoutWrapper"]:has(> .st-key-pager_top) { margin-left: auto; }
@@ -337,9 +335,9 @@ html, body, .stApp, [data-testid="stMain"] { background: var(--ground) !importan
   .st-key-query { order: 2; flex: 1 0 100% !important; }
   [class*="st-key-save_url_input_"] { order: 3; margin: 0; flex: 1 1 0 !important; }
   .st-key-save_button { order: 4; }
-  .st-key-cover_tabs { padding: 0 0 0 12px; }
-  .st-key-cover_tabs [role="radiogroup"] { grid-auto-columns: 82px; gap: 7px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
-  .st-key-bar { padding: 22px 12px 8px; }
+  .st-key-cover_tabs { padding: 0 0 14px 12px; }
+  .st-key-cover_tabs [role="radiogroup"] { display: grid; grid-template-rows: 32px 32px; grid-auto-flow: column; grid-auto-columns: max-content; overflow-x: auto; scrollbar-width: none; }
+  .st-key-bar { padding: 14px 12px 8px; }
   .st-key-bar > :first-child { order: -2; }
   .st-key-bar > [data-testid="stLayoutWrapper"]:has(> .st-key-pager_top) { order: -1; }
   .st-key-bar > .st-key-selected_tags, .st-key-bar > .st-key-selected_year, .st-key-bar > [class*="st-key-selected_month_"] { flex: 1 1 40% !important; width: auto !important; min-width: 0; }
@@ -808,7 +806,15 @@ DRAG_JS = """
   var ITEM = '[class*="st-key-card"], [class*="st-key-row_"]';
   function closest(target, selector) { return target && target.closest ? target.closest(selector) : null; }
   function tabs() { return Array.prototype.slice.call(doc.querySelectorAll('.st-key-cover_tabs [data-baseweb="radio"]')); }
-  function tabAt(e) { var t = closest(e.target, '.st-key-cover_tabs [data-baseweb="radio"]'); return t && t.classList.contains('sb-droppable') ? t : null; }
+  // しおりの隙間や切れ込みの上でも、すぐ隣(6pxまで)のしおりに落とせるようにする。
+  function tabAt(e) {
+    if (!closest(e.target, '.st-key-cover_tabs')) { return null; }
+    return tabs().filter(function (t) {
+      var b = t.getBoundingClientRect(), m = 6;
+      return t.classList.contains('sb-droppable') && e.clientX >= b.left - m && e.clientX <= b.right &&
+        e.clientY >= b.top - m && e.clientY <= b.bottom + m;
+    })[0] || null;
+  }
   function mark(tab) { tabs().forEach(function (t) { t.classList.toggle('sb-over', t === tab); }); }
   function articleId(el) { var m = /st-key-(?:card\\d|row)_(\\d+)/.exec(el.className); return m && m[1]; }
   function makeGhost(el) {
