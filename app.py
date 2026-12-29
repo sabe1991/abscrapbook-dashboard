@@ -9,7 +9,7 @@ AB Workout ダッシュボード(`../../ワークアウトダッシュボード/
 保存・移動・削除という書き込み操作が要るため、`view.html` + JS埋め込み方式ではなく、
 素のStreamlitウィジェット(selectbox・button・popover等)で組んでいる
 (実装計画フェーズ3の決定どおり)。見た目は、`key`を付けた部品に付くクラス(`st-key-…`)を
-手がかりに下のCSSで整えている。書き込み用トークンは常にサーバー側(このスクリプト)だけが持ち、
+手がかりに`theme.css`で整えている。書き込み用トークンは常にサーバー側(このスクリプト)だけが持ち、
 ブラウザ・ブックマークレットには一切渡さない。
 
 ローカルで動かす場合:
@@ -19,7 +19,9 @@ AB Workout ダッシュボード(`../../ワークアウトダッシュボード/
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 import os
 import random
@@ -27,15 +29,16 @@ import re
 import time
 import unicodedata
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from html import escape
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import streamlit as st
 import streamlit.components.v1 as components
 
-from github_client import RepoConfig, get_json, put_json
+from github_client import RepoConfig, commit_files, get_json, list_json, put_json
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # ローカル開発時は dashboard/ の1つ上(プロジェクト直下)、
@@ -60,6 +63,9 @@ NOTICE_ICONS = {"error": ":material/error:", "warning": ":material/warning:", "s
 
 FOLDER_ALL = "__all__"
 FOLDER_UNCLASSIFIED = "__unclassified__"
+# PCで作り、まだスマホに取り込まれていないフォルダ。idが無いので名前で指す。
+FOLDER_NEW_PREFIX = "new:"
+COMMANDS_DIR = "commands"
 VIEW_WALL = "壁"
 VIEW_LEDGER = "台帳"
 
@@ -101,330 +107,27 @@ BRAND_MARK = "data:image/svg+xml," + quote(
     'A1.8,1.8 0 0 1 34,75.5V44A5,5 0 0 1 39,39Z"/></svg>'
 )
 
-THEME_CSS = r"""
-/* ==== 土台 ==== */
-html, body, .stApp, [data-testid="stMain"] { background: var(--ground) !important; color: var(--ink); color-scheme: var(--scheme); }
-.stApp, .stApp p, .stApp label, .stApp input, .stApp [data-testid="stMarkdownContainer"], [data-baseweb="select"], .stApp button, [data-baseweb="popover"], [data-baseweb="popover"] li, [data-testid="stToast"] {
-  font-family: "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif; font-variant-numeric: tabular-nums;
-}
-/* アイコンは専用フォント(文字の並びが絵柄に変わる)なので、上の書体の指定から外す。 */
-[data-testid="stIconMaterial"] { font-family: "Material Symbols Rounded" !important; }
-[data-testid="stMainBlockContainer"] { padding: 0 !important; max-width: none !important; }
-[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] { gap: 0 !important; }
-/* st.markdownの下端には-16pxの余白が付き、自前のdivだけを出すと次の要素が食い込む。 */
-.stApp [data-testid="stMarkdownContainer"] { margin-bottom: 0 !important; }
-/* 標準ヘッダーは表紙に重なるので消す。処理中の印だけは右下に残す。 */
-[data-testid="stHeader"] { height: 0 !important; min-height: 0 !important; background: none !important; }
-[data-testid="stMainMenu"], [data-testid="stAppDeployButton"], [data-testid="stToolbarActions"],
-[data-testid="stExpandSidebarButton"] { display: none !important; }
-[data-testid="stStatusWidget"] {
-  position: fixed; right: 16px; bottom: 16px; z-index: 200; padding: 4px 10px; border-radius: 8px;
-  background: var(--float); color: var(--ink); box-shadow: var(--shadow);
-}
-[data-testid="stElementContainer"]:has(> [data-testid="stMarkdown"] style) { display: none; }
-[data-testid="stElementContainer"]:has(> iframe[height="0"]) { height: 0; overflow: hidden; }
 
-/* ==== 表紙。グラデーションは画面基準で敷き、2段に分けた表紙の継ぎ目が出ないようにする ==== */
-.st-key-cover_top, .st-key-cover_tabs {
-  background: linear-gradient(100deg, var(--cover-start), var(--cover-end) 75%) fixed; color: var(--on-cover);
-}
-.st-key-cover_top { padding: 14px 24px; gap: 10px !important; flex-wrap: nowrap !important; align-items: center !important; }
-/* stickyの動ける範囲は親要素の高さまで。親は部品と同じ高さの入れ物なので、入れ物の方を固定する。 */
-[data-testid="stLayoutWrapper"]:has(> .st-key-cover_top) { position: sticky; top: 0; z-index: 40; }
-.sb-brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; white-space: nowrap; margin-right: 12px; }
-.sb-brand::before { content: ""; width: 22px; height: 26px; background: url("__BRAND_MARK__") center/contain no-repeat; }
-.st-key-cover_top > :first-child { flex: none !important; width: auto !important; }
-.st-key-query { flex: 0 1 270px !important; min-width: 0 !important; }
-[class*="st-key-save_url_input_"] { flex: 1 1 200px !important; min-width: 0 !important; margin-left: 12px; }
-.st-key-save_button, .st-key-theme_mode { flex: none !important; width: auto !important; }
+def read_asset(name: str) -> str:
+    with open(os.path.join(HERE, name), encoding="utf-8") as f:
+        return f.read()
 
-/* ==== 入力欄・選択欄 ==== */
-[data-testid="stTextInputRootElement"], [data-baseweb="select"] > div {
-  min-height: 36px !important; border: 0 !important; border-radius: 8px !important; font-size: 13px;
-  background: var(--surface) !important; color: var(--ink) !important;
-}
-[data-testid="stTextInputRootElement"], [data-testid="stSelectbox"] [data-baseweb="select"] > div { height: 36px !important; }
-[data-testid="stSelectbox"] [data-baseweb="select"] > div > div { align-items: center; }
-[data-testid="stTextInputRootElement"] > div, [data-testid="stTextInputRootElement"] [data-baseweb="base-input"] { background: none !important; }
-[data-testid="stTextInputRootElement"] input { font-size: 13px; padding: 0 10px; color: inherit !important; -webkit-text-fill-color: currentColor; caret-color: currentColor; }
-[data-testid="stTextInputRootElement"]:focus-within, [data-baseweb="select"] > div:focus-within { outline: 2px solid var(--sel); outline-offset: 1px; }
-.st-key-cover_top [data-testid="stTextInputRootElement"] { background: var(--cover-field) !important; color: var(--on-cover) !important; }
-.st-key-cover_top input { color: var(--on-cover) !important; }
-[data-testid="stTextInputRootElement"] [data-baseweb="base-input"] { color: inherit !important; }
-.st-key-cover_top input::placeholder { color: var(--on-cover) !important; opacity: .9 !important; }
-.st-key-cover_top [data-testid="stTextInputIcon"] * { color: var(--on-cover) !important; }
-[data-testid="InputInstructions"] { display: none; }
-[data-baseweb="select"] * { color: var(--ink) !important; }
-[data-baseweb="select"] svg { fill: currentColor; }
-[data-baseweb="select"] [data-baseweb="tag"] { background: var(--sel) !important; height: 24px; margin: 2px; }
-[data-baseweb="select"] [data-baseweb="tag"] * { color: var(--on-sel) !important; }
-/* 選択肢の一覧と「⋯」の中身はbody直下に描かれる。 */
-[data-baseweb="popover"] > div, [data-baseweb="popover"] ul, [data-baseweb="popover"] [data-testid="stSelectboxVirtualDropdown"],
-[data-baseweb="popover"] [data-testid="stMultiSelectDropdown"], [data-testid="stPopoverBody"] {
-  background: var(--float) !important; color: var(--ink) !important;
-}
-[data-baseweb="popover"] li { font-size: 13px; background: none !important; color: var(--ink) !important; }
-[data-baseweb="popover"] li * { color: inherit !important; }
-[data-baseweb="popover"] li:hover { background: var(--field) !important; }
-[data-baseweb="popover"] li[aria-selected="true"] { background: var(--sel) !important; color: var(--on-sel) !important; font-weight: 700; }
 
-/* ==== ボタン ==== */
-.stApp button[data-testid^="stBaseButton-"], [data-testid="stPopoverBody"] button {
-  min-height: 36px; height: 36px; padding: 0 12px; border: 0; border-radius: 8px; box-shadow: none; white-space: nowrap;
-  background: var(--surface); color: var(--ink);
-}
-.stApp button[data-testid^="stBaseButton-"] p, [data-testid="stPopoverBody"] button p { font-size: 13px; color: inherit; }
-.stApp button:focus-visible, [data-testid="stPopoverBody"] button:focus-visible { outline: 2px solid var(--sel) !important; outline-offset: 2px; }
-.stApp button:disabled { background: none !important; color: var(--outline) !important; }
-.st-key-cover_top .st-key-save_button button { background: var(--cream) !important; color: var(--on-cream) !important; }
-.st-key-save_button button p { font-weight: 600; }
+def run_js(name: str, seq: int | None = None) -> None:
+    """高さ0のiframeからスクリプトを動かす(StreamlitにはJavaScriptを動かす正式な部品が無いため)。
 
-/* ==== 横並びの切り替え(明暗・並び順・見せ方)とフォルダのしおり。どちらも中身はst.radio ==== */
-[data-baseweb="radio"] { margin: 0 !important; cursor: pointer; }
-[data-baseweb="radio"] > div:first-child { display: none; }
-[data-baseweb="radio"] > div:last-child { padding: 0 !important; color: inherit !important; }
-[data-baseweb="radio"] p { color: inherit !important; font-size: 12.5px; white-space: nowrap; }
-[data-baseweb="radio"]:has(input:checked) { background: var(--sel) !important; color: var(--on-sel) !important; }
-[data-baseweb="radio"]:has(input:checked) p { font-weight: 700; }
-[data-baseweb="radio"]:has(input:focus-visible) { outline: 2px solid var(--cream); outline-offset: -3px; }
-:is(.st-key-theme_mode, .st-key-sort_order, .st-key-view_mode) [role="radiogroup"] {
-  height: 36px; min-height: 36px; padding: 3px; gap: 0; border-radius: 8px; background: var(--surface); flex-wrap: nowrap;
-}
-.st-key-theme_mode [role="radiogroup"] { background: var(--cover-field); }
-:is(.st-key-theme_mode, .st-key-sort_order, .st-key-view_mode) [data-baseweb="radio"] { flex: 1; height: 30px; padding: 0 10px; border-radius: 6px; justify-content: center; align-items: center; }
-
-/* スマホアプリと同じ、横に寝かせたリボン。右端がV字に切れ込む。長さは名前に合わせ、入りきらなければ折り返す。 */
-.st-key-cover_tabs { padding: 0 24px 14px; flex: none !important; height: auto !important; position: relative; z-index: 11; }
-.st-key-cover_tabs :is([data-testid="stElementContainer"], .stRadio) { width: 100% !important; }
-.st-key-cover_tabs [role="radiogroup"] { display: flex; flex-wrap: wrap; gap: 9px 6px; width: 100%; }
-.st-key-cover_tabs [data-baseweb="radio"] {
-  height: 32px; padding: 0 24px 0 12px; border-radius: 4px 0 0 4px; background: var(--cover-field);
-  display: flex; align-items: center; clip-path: polygon(0 0, 100% 0, calc(100% - 11.5px) 50%, 100% 100%, 0 100%);
-}
-html:not(.sb-dragging) .st-key-cover_tabs [data-baseweb="radio"]:not(:has(input:checked)):hover {
-  background: linear-gradient(rgba(255,246,228,.14) 0 0), var(--cover-field);
-}
-.st-key-cover_tabs [data-baseweb="radio"] p { display: flex; align-items: baseline; gap: 7px; font-size: 14px; font-weight: 600; }
-/* 件数は名前の後ろに小さく出す。 */
-.st-key-cover_tabs [data-baseweb="radio"] strong { order: 1; font-size: 12px; font-weight: 600; }
-
-/* ==== 記事をしおりへドラッグして移動する(DRAG_JSがクラスを付け外しする) ==== */
-.st-key-drag_move { position: absolute !important; width: 1px !important; height: 1px; overflow: hidden; clip-path: inset(50%); }
-/* 一覧を下まで送っていても落とせるよう、ドラッグ中だけしおりの段を上に固定する。 */
-.sb-dragging [data-testid="stLayoutWrapper"]:has(> .st-key-cover_tabs) { position: sticky; top: 64px; z-index: 30; }
-.sb-dragging .st-key-cover_tabs { box-shadow: var(--shadow); }
-.sb-dragging .st-key-cover_tabs [data-baseweb="radio"] * { pointer-events: none; }
-.sb-dragging .st-key-cover_tabs [data-baseweb="radio"]:not(.sb-droppable) { opacity: .45; }
-.st-key-cover_tabs [data-baseweb="radio"].sb-over { background: var(--cream) !important; color: var(--on-cream) !important; }
-.sb-dragged { opacity: .4; }
-/* ドラッグ中にポインタへ付いてくる小さな札。ブラウザが絵として写し取るので、画面の外に置く。 */
-.sb-ghost { position: fixed; top: -200px; left: 0; padding: 24px 0 0 12px; pointer-events: none; }
-.sb-ghost-chip {
-  display: flex; align-items: center; gap: 6px; box-sizing: border-box; max-width: 168px; height: 36px; padding: 4px 8px 4px 4px;
-  border-radius: 8px; background: var(--float); color: var(--ink); border: 1px solid var(--outline);
-  font: 600 12px/1.3 "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif;
-}
-.sb-ghost-chip img { flex: none; width: 38px; height: 26px; object-fit: cover; border-radius: 5px; }
-.sb-ghost-chip img.sb-ghost-icon { width: 18px; height: 18px; margin-left: 4px; object-fit: contain; }
-.sb-ghost-chip span { min-width: 0; padding-left: 2px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-[class*="st-key-card"][draggable="true"], [class*="st-key-row_"][draggable="true"] { cursor: grab; }
-
-/* ==== 絞り込みの帯 ==== */
-[data-testid="stElementContainer"]:has(.sb-list-top) { height: 0; }
-[data-testid="stLayoutWrapper"]:has(> .st-key-bar) { position: sticky; top: 60px; z-index: 10; }
-.st-key-bar { background: var(--ground); padding: 14px 24px 8px; gap: 8px !important; align-items: center !important; flex-wrap: nowrap !important; }
-.st-key-bar > * { flex: none !important; width: auto !important; }
-.st-key-bar > :first-child { margin-right: auto; }
-.st-key-bar > .st-key-selected_tags { width: 190px !important; }
-.st-key-bar > .st-key-selected_year { width: 164px !important; }
-.st-key-bar > [class*="st-key-selected_month_"] { width: 140px !important; }
-.st-key-bar > .st-key-link_state { width: 144px !important; }
-/* タグを何個選んでも、固定の帯の高さを変えない(あふれた札は欄の中で送る)。 */
-.st-key-selected_tags [data-baseweb="select"] > div { max-height: 36px; overflow-y: auto; scrollbar-width: none; }
-.sb-count { font-size: 13px; white-space: nowrap; }
-:is(.st-key-pager_top, .st-key-pager_bottom) { gap: 4px !important; align-items: center !important; flex-wrap: nowrap !important; width: auto !important; }
-:is(.st-key-pager_top, .st-key-pager_bottom) > * { flex: none !important; width: auto !important; }
-.sb-page { font-size: 13px; font-weight: 600; padding: 0 6px; white-space: nowrap; }
-.st-key-pager_bottom { justify-content: flex-end; padding: 0 24px 24px; }
-.st-key-search_all { padding: 0 24px 8px; }
-.st-key-clear_filters { display: flex; justify-content: center; width: 100% !important; }
-.st-key-clear_filters :is(.stButton, button) { width: auto !important; }
-.sb-none { padding: 56px 16px 20px; text-align: center; color: var(--ink-2); }
-.st-key-notices { padding: 24px 24px 0; }
-.st-key-notices:empty, [data-testid="stLayoutWrapper"]:has(> .st-key-notices:empty) { display: none; }
-[data-testid="stAlertContainer"] { background: var(--surface) !important; color: var(--ink) !important; border: 1px solid var(--outline); }
-[data-testid="stAlertContainer"] * { color: inherit !important; }
-[data-testid="stAlertContainer"] p { margin: 0 !important; font-size: 13px; }
-/* 種類は左の線とアイコンで見分ける。 */
-[data-testid="stAlertContainer"]:has([data-testid="stAlertContentWarning"]) { border-left: 4px solid var(--primary); }
-[data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"]) { border-color: var(--danger); border-left-width: 4px; }
-/* 通知は右下へ。標準の右上だと、続けてドラッグするときに右端のしおりを隠す。 */
-[data-testid="stToastContainer"] { inset: auto 16px 56px auto !important; }
-[data-testid="stToast"] { background: var(--float) !important; color: var(--ink) !important; box-shadow: var(--shadow); }
-[data-testid="stToast"] * { color: inherit !important; }
-
-/* ==== 記事の壁。1段86pxの格子に、題名だけ=1段・説明あり=2段・画像あり=3段で詰める ==== */
-.st-key-wall { display: grid !important; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: 86px; grid-auto-flow: dense; gap: 10px !important; padding: 4px 24px 20px; }
-.st-key-wall > :has(> [class*="st-key-card2_"]) { grid-row: span 2; }
-.st-key-wall > :has(> [class*="st-key-card3_"]) { grid-row: span 3; }
-/* 格子の高さいっぱいまで、間に挟まる入れ物ごとカードを伸ばす。 */
-.st-key-wall > [data-testid="stLayoutWrapper"], .st-key-wall [class*="st-key-card"],
-.st-key-wall [class*="st-key-card"] > [data-testid="stElementContainer"]:first-child,
-.st-key-wall [class*="st-key-card"] :is([data-testid="stMarkdown"], [data-testid="stMarkdownContainer"]) {
-  display: grid !important; grid-template: minmax(0, 1fr) / minmax(0, 1fr); width: 100% !important; height: 100% !important;
-}
-.st-key-wall [class*="st-key-card"] { position: relative; gap: 0 !important; background: var(--surface); border-radius: 10px; }
-/* 縁は画像の上にも出るよう、カードにかぶせて描く。 */
-.st-key-wall [class*="st-key-card"]::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--edge); border-radius: 10px; pointer-events: none; }
-.sb-card { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
-.stApp :is(.sb-card, .sb-row) a { color: inherit; text-decoration: none; }
-.stApp :is(.sb-card, .sb-row) a:hover { text-decoration: underline; }
-.stApp :is(.sb-card, .sb-row) a:focus-visible { outline: 2px solid var(--sel); outline-offset: 1px; }
-/* 画像の後ろにサイトのアイコンを敷き、画像を読み込めないときはそれが見えるようにする。 */
-.sb-pic { position: relative; height: 154px; flex: none; display: block; overflow: hidden; border-radius: 10px 10px 0 0; background: var(--field) var(--icon) center/32px 32px no-repeat; }
-.sb-pic img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 0; }
-/* 読めなかった画像にだけ::afterが描かれるので、壊れた画像の印をサイトのアイコンで覆う。 */
-.sb-pic img::after, .sb-slot img::after { content: ""; position: absolute; inset: 0; background: var(--field) var(--icon) center/32px 32px no-repeat; }
-.sb-slot img::after { background: var(--surface) var(--icon) center/20px 20px no-repeat; }
-.sb-in { flex: 1; min-height: 0; overflow: hidden; min-width: 0; display: flex; flex-direction: column; padding: 9px 12px 5px; }
-.sb-title, .sb-text { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; flex: none; }
-.sb-title { font-weight: 600; font-size: 14px; line-height: 1.42; -webkit-line-clamp: 2; }
-.sb-text { font-size: 12.5px; line-height: 1.55; color: var(--ink-2); margin-top: 3px; flex: 0 1 auto; min-height: 0; }
-.sb-l1 { -webkit-line-clamp: 1; } .sb-l2 { -webkit-line-clamp: 2; } .sb-l3 { -webkit-line-clamp: 3; } .sb-l5 { -webkit-line-clamp: 5; }
-.sb-meta { display: flex; align-items: center; gap: 6px; height: 26px; margin-top: auto; padding-right: 32px; font-size: 12px; color: var(--ink-2); white-space: nowrap; flex: none; }
-.sb-meta > * { flex: none; }
-/* 透過のアイコンは暗い面で見えなくなるので、ダークだけ明るい下地(icon-bg)を敷く。 */
-.sb-meta img { width: 16px; height: 16px; border-radius: 3px; object-fit: contain; background: var(--icon-bg); box-shadow: 0 0 0 1px var(--icon-bg); }
-.sb-meta .sb-site { flex: 0 1 auto; min-width: 24px; overflow: hidden; text-overflow: ellipsis; }
-.sb-meta .sb-folder { color: var(--ink); font-weight: 600; margin-left: 4px; }
-.stApp :is(.sb-card, .sb-row) a.sb-dead { color: var(--primary); font-weight: 600; }
-.st-key-wall [class*="st-key-card"] > :has([data-testid="stPopover"]) { position: absolute; right: 6px; bottom: 5px; width: auto !important; }
-/* 「⋯」だけを見せる。名前(移動・削除)は読み上げ用に残し、開閉の矢印は消す。 */
-.stApp [data-testid="stPopoverButton"] {
-  position: relative; width: 32px; min-width: 32px; height: 26px; min-height: 26px; padding: 0; border: 0;
-  border-radius: 8px; box-shadow: none; background: none; color: var(--ink-2); justify-content: center;
-}
-/* 見た目はそのままで、押せる範囲だけ広げる。 */
-.st-key-wall [data-testid="stPopoverButton"]::before { content: ""; position: absolute; inset: -5px -6px; }
-[data-testid="stPopover"] > div:first-child { display: flex; }
-.stApp [data-testid="stPopoverButton"]:hover { background: var(--field); }
-.stApp [data-testid="stPopoverButton"] > span { margin: 0; }
-.stApp [data-testid="stPopoverButton"] > [data-testid="stMarkdownContainer"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.stApp [data-testid="stPopoverButton"] > div:last-child { display: none; }
-[data-testid="stPopoverBody"] { width: 240px !important; min-width: 0 !important; padding: 12px !important; border: 1px solid var(--line) !important; border-radius: 12px !important; box-shadow: var(--shadow) !important; }
-[data-testid="stPopoverBody"] [data-testid="stVerticalBlock"] { gap: 8px !important; }
-[data-testid="stPopoverBody"] [data-testid="stWidgetLabel"] p { font-size: 12.5px; color: var(--ink); }
-[data-testid="stPopoverBody"] [data-baseweb="select"] > div, [data-testid="stPopoverBody"] button { background: var(--surface) !important; border: 1px solid var(--outline) !important; }
-[data-testid="stPopoverBody"] [class*="st-key-del_"] button:has(strong) { background: var(--danger) !important; color: var(--on-danger) !important; border-color: transparent !important; }
-.st-key-bar .st-key-undo button p { font-weight: 600; }
-
-/* ==== 台帳。1件1行で、フォルダを行の右端で直接変える ==== */
-.st-key-ledger { gap: 0 !important; margin: 4px 24px 20px; width: auto !important; background: var(--surface); border-radius: 10px; outline: 1px solid var(--edge); outline-offset: -1px; }
-[class*="st-key-row_"] {
-  display: grid !important; grid-template-columns: minmax(0, 1fr) 160px 32px; gap: 0 12px !important; align-items: center !important;
-  min-height: 41px; padding: 4px 12px; border-bottom: 1px solid var(--line);
-}
-.st-key-ledger > :last-child [class*="st-key-row_"] { border-bottom: 0; }
-[class*="st-key-row_"] > * { width: 100% !important; min-width: 0 !important; }
-[class*="st-key-row_"] [data-baseweb="select"] > div { min-height: 32px !important; height: 32px !important; font-size: 12.5px; background: var(--field) !important; }
-.stApp [class*="st-key-row_"] [data-testid="stPopoverButton"] { height: 32px; }
-.sb-row { display: grid; grid-template-columns: 78px 60px minmax(0, 1fr) 168px; gap: 0 12px; align-items: center; }
-.sb-date { font-size: 12.5px; color: var(--ink-2); text-align: right; white-space: nowrap; }
-.sb-date b { color: var(--ink); }
-.sb-slot { position: relative; display: block; height: 32px; border-radius: 5px; overflow: hidden; background: var(--icon) center/20px 20px no-repeat, linear-gradient(var(--icon-bg) 0 0) center/24px 24px no-repeat; }
-.sb-tall .sb-slot { height: 42px; }
-.sb-slot img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: 0; }
-.sb-line { display: flex; gap: 10px; align-items: baseline; min-width: 0; }
-.sb-row :is(.sb-name, .sb-desc, .sb-from) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.sb-name { font-weight: 600; font-size: 14px; }
-.sb-desc, .sb-from { font-size: 12.5px; color: var(--ink-2); }
-.sb-row .sb-dead { font-size: 12px; flex: none; }
-.sb-under { display: none; }
-/* 題名がURLのままの記事は、本物の題名より控えめにする。 */
-.stApp :is(.sb-card, .sb-row) a.sb-raw { font-weight: 400; color: var(--ink-2); }
-
-/* 説明文の無い画像カードは、余った高さを画像に回す。 */
-@media (min-width: 701px) {
-  .sb-s3:not(:has(.sb-text)) .sb-pic { flex: 1 1 154px; height: auto; min-height: 154px; }
-  .sb-s3:not(:has(.sb-text)) .sb-in { flex: none; }
-}
-
-/* ==== 幅が狭いとき ==== */
-@media (max-width: 1200px) {
-  .st-key-wall { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
-@media (max-width: 1540px) { .st-key-bar { flex-wrap: wrap !important; } }
-/* しおりを小さめにする幅。1200px以下のほか、1920px前後でも、そのままだと最後の1〜2枚だけが2行目に落ちるため。 */
-@media (max-width: 1200px), (min-width: 1800px) and (max-width: 2100px) {
-  .st-key-cover_tabs [role="radiogroup"] { gap: 8px 5px; }
-  .st-key-cover_tabs [data-baseweb="radio"] { padding: 0 19px 0 9px; }
-  .st-key-cover_tabs [data-baseweb="radio"] p { font-size: 13px; gap: 5px; }
-  .st-key-cover_tabs [data-baseweb="radio"] strong { font-size: 11px; }
-}
-/* しおりが1行に収まる幅では、しおりの行も表紙の上段(64px)のすぐ下に固定し、絞り込みの帯をその下(+54px)にずらす。
-   フォルダが増えても2行にせず、しおりを縮めて1行を保つ(2行になると帯に重なるため)。 */
-@media (min-width: 1800px) {
-  [data-testid="stLayoutWrapper"]:has(> .st-key-cover_tabs),
-  .sb-dragging [data-testid="stLayoutWrapper"]:has(> .st-key-cover_tabs) { position: sticky; top: 64px; z-index: 30; }
-  [data-testid="stLayoutWrapper"]:has(> .st-key-bar) { top: 118px; }
-  .st-key-cover_tabs [role="radiogroup"] { flex-wrap: nowrap; }
-  .st-key-cover_tabs [data-baseweb="radio"], .st-key-cover_tabs [data-baseweb="radio"] > div:last-child { min-width: 0; overflow: hidden; }
-}
-@media (min-width: 701px) and (max-width: 1400px) {
-  .st-key-bar > [data-testid="stLayoutWrapper"]:has(> .st-key-pager_top) { margin-left: auto; }
-}
-@media (max-width: 900px) { .st-key-wall { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 700px) {
-  [data-testid="stLayoutWrapper"]:has(> .st-key-cover_top), [data-testid="stLayoutWrapper"]:has(> .st-key-bar) { position: static; }
-  .sb-dragging [data-testid="stLayoutWrapper"]:has(> .st-key-cover_tabs) { top: 0; }
-  .st-key-cover_top { flex-wrap: wrap !important; padding: 10px 12px; gap: 8px !important; }
-  .sb-brand { margin: 0; }
-  .st-key-theme_mode { order: 1; margin-left: auto; }
-  .st-key-query { order: 2; flex: 1 0 100% !important; }
-  [class*="st-key-save_url_input_"] { order: 3; margin: 0; flex: 1 1 0 !important; }
-  .st-key-save_button { order: 4; }
-  .st-key-cover_tabs { padding: 0 0 14px 12px; }
-  .st-key-cover_tabs [role="radiogroup"] { display: grid; grid-template-rows: 32px 32px; grid-auto-flow: column; grid-auto-columns: max-content; overflow-x: auto; scrollbar-width: none; }
-  .st-key-bar { padding: 14px 12px 8px; }
-  .st-key-bar > :first-child { order: -2; }
-  .st-key-bar > [data-testid="stLayoutWrapper"]:has(> .st-key-pager_top) { order: -1; }
-  .st-key-bar > .st-key-selected_tags, .st-key-bar > .st-key-selected_year, .st-key-bar > .st-key-link_state, .st-key-bar > [class*="st-key-selected_month_"] { flex: 1 1 40% !important; width: auto !important; min-width: 0; }
-  .st-key-bar > .st-key-sort_order { flex: 1 1 100% !important; order: 1; }
-  .st-key-bar > .st-key-reshuffle { order: 2; }
-  .st-key-notices { padding: 24px 12px 0; }
-  .st-key-pager_bottom { padding: 0 12px 24px; }
-  .st-key-wall { grid-template-columns: minmax(0, 1fr); grid-auto-rows: auto; gap: 8px !important; padding: 4px 12px 20px; }
-  .st-key-wall > [data-testid="stLayoutWrapper"] { grid-row: auto !important; }
-  .st-key-wall > [data-testid="stLayoutWrapper"], .st-key-wall [class*="st-key-card"],
-  .st-key-wall [class*="st-key-card"] > [data-testid="stElementContainer"]:first-child,
-  .st-key-wall [class*="st-key-card"] :is([data-testid="stMarkdown"], [data-testid="stMarkdownContainer"]) { grid-template-rows: auto; }
-  .sb-card { min-height: 84px; }
-  .sb-s3 { flex-direction: row; min-height: 104px; }
-  .sb-s3 .sb-pic { width: 112px; height: auto; border-radius: 10px 0 0 10px; }
-  .sb-s3 .sb-text { display: none; }
-  .sb-s3 .sb-meta:has(.sb-folder) .sb-site { display: none; }
-  .sb-text { -webkit-line-clamp: 2; }
-  .sb-meta { height: 32px; padding-right: 40px; }
-  .stApp [data-testid="stPopoverButton"], .stApp [class*="st-key-row_"] [data-testid="stPopoverButton"] { width: 40px; height: 36px; }
-  .st-key-ledger { margin: 4px 12px 20px; }
-  /* 題名の下の行に、日付・フォルダの選択欄・「⋯」を並べる。 */
-  [class*="st-key-row_"] { display: block !important; position: relative; padding: 6px 10px; }
-  [class*="st-key-row_"] > :nth-child(2) { position: absolute; right: 48px; bottom: 5px; width: 116px !important; }
-  [class*="st-key-row_"] > :nth-child(3) { position: absolute; right: 4px; bottom: 3px; width: 40px !important; }
-  .sb-row { grid-template-columns: 60px minmax(0, 1fr); gap: 0 10px; }
-  .sb-row > .sb-date, .sb-row > .sb-from, .sb-desc, .sb-line .sb-dead { display: none; }
-  .sb-name { white-space: normal !important; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; line-height: 1.4; }
-  .sb-under .sb-from { display: none; }
-  /* 右側に選択欄が重なるので、日付の幅で折り返して「リンク切れ」を下に出す。 */
-  .sb-under { display: flex; flex-wrap: wrap; align-content: center; align-items: center; width: 84px; height: 34px; gap: 0 6px; line-height: 16px; font-size: 12px; color: var(--ink-2); white-space: nowrap; }
-}
-"""
+    seqはそのたびに変わる値。生成HTMLが前回と同じだとiframeが作り直されず、2回目が動かない。
+    """
+    script = read_asset(name)
+    if seq is not None:
+        script = script.replace("__SEQ__", str(seq))
+    components.html(f"<script>\n{script}</script>", height=0)
 
 
 def build_theme_css(theme_mode: str) -> str:
     palette = PALETTE["dark" if theme_mode == "ダーク" else "light"]
     variables = " ".join(f"--{k}: {v};" for k, v in palette.items())
-    return f"<style>:root {{ {variables} }}{THEME_CSS.replace('__BRAND_MARK__', BRAND_MARK)}</style>"
+    return f"<style>:root {{ {variables} }}{read_asset('theme.css').replace('__BRAND_MARK__', BRAND_MARK)}</style>"
 
 
 def keep_choice(key: str, default, options=None):
@@ -556,19 +259,29 @@ def load_data() -> tuple[dict, str]:
     st.stop()
 
 
+def say(text: str, icon: str, duration: str = "short") -> None:
+    """右下の通知をためる。小窓(st.dialog)の中のコールバックから直接出すと、Streamlitが画面全体を消してしまうため。"""
+    st.session_state.setdefault("toasts", []).append((text, icon, duration))
+
+
+def flush_toasts() -> None:
+    for text, icon, duration in st.session_state.pop("toasts", []):
+        st.toast(text, icon=icon, duration=duration)
+
+
 def notify(kind: str, text: str, toast: bool = True) -> None:
     """知らせを、次に画面を描くとき表紙の下に出す(操作のコールバックの中からでも同じ場所に出すため)。"""
     st.session_state.setdefault("notices", []).append((kind, text))
     if toast:
         # 一覧を下まで送っていると表紙の下は見えないので、固定位置の通知でも知らせる。
-        st.toast(text, icon=NOTICE_ICONS[kind], duration="long" if kind == "error" else "short")
+        say(text, icon=NOTICE_ICONS[kind], duration="long" if kind == "error" else "short")
 
 
-def queue_command(command: dict) -> bool:
-    """`abscrapbook-inbox` に命令ファイルを1つ書き込む。設定が無ければ False(通信しない)。
+def send_commands(commands: list[dict]) -> list[str] | None:
+    """`abscrapbook-inbox` に命令ファイルを書き込み、そのパスを返す。送れなければ None。
 
     ファイル名の先頭はタイムスタンプ(ミリ秒)にして、Android側(`InboxProcessor`)が
-    名前の昇順=古い順に処理できるようにしている。
+    名前の昇順=古い順に処理できるようにしている。2件以上は1つのコミットにまとめ、途中までで止まらないようにする。
     """
     cfg = inbox_cfg()
     if cfg is None:
@@ -577,14 +290,59 @@ def queue_command(command: dict) -> bool:
             "PCからの保存・移動・削除には、ダッシュボードのSecretsに`[github_inbox]`の設定が必要です。"
             "詳しくは「デプロイ手順.md」を参照してください。"
         )
-        return False
-    filename = f"commands/{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}.json"
+        return None
+    now = int(time.time() * 1000)
+    files = {f"{COMMANDS_DIR}/{now + i}-{uuid.uuid4().hex[:8]}.json": c for i, c in enumerate(commands)}
     try:
-        put_json(cfg, filename, command, f"ダッシュボードからの指示: {command['type']}")
-        return True
+        if len(files) == 1:
+            path, command = next(iter(files.items()))
+            put_json(cfg, path, command, f"ダッシュボードからの指示: {command['type']}")
+        else:
+            commit_files(cfg, files, f"ダッシュボードからの指示: {commands[0]['type']} {len(files)}件")
     except Exception as e:
         notify("error", f"指示を送信できませんでした({error_text(e)})。少しおいてもう一度お試しください")
-        return False
+        return None
+    inbox = inbox_store()["commands"]
+    for path, command in files.items():
+        inbox[path.rsplit("/", 1)[1]] = {"command": command, "gone_at": None}
+    return list(files)
+
+
+INBOX_REFRESH_SEC = 60
+
+
+@st.cache_resource
+def inbox_store() -> dict:
+    """送信済みで、まだ`latest.json`に反映されていない指示。{ファイル名: {"command", "gone_at"}}。
+
+    指示はスマホが取り込むまで`latest.json`に反映されない。これを一覧に重ねて見せないと、
+    再読み込みしたときに、片付けた記事が元のフォルダに戻って見える。
+    """
+    return {"commands": {}, "checked_at": 0.0}
+
+
+def pending_commands(generated_at: str) -> list[dict]:
+    """未反映の指示を古い順に返す。generated_atは`latest.json`が作られた時刻(UTC)。"""
+    store, cfg = inbox_store(), inbox_cfg()
+    if cfg is None:
+        return []
+    known = store["commands"]
+    if time.time() - store["checked_at"] >= INBOX_REFRESH_SEC:
+        store["checked_at"] = time.time()
+        try:
+            found = list_json(cfg, COMMANDS_DIR)
+        except Exception:
+            found = None  # 読めないときは、分かっている分だけで続ける
+        if found is not None:
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            for name, command in found.items():
+                known[name] = {"command": command, "gone_at": None}
+            for name in known.keys() - found.keys():
+                known[name]["gone_at"] = known[name]["gone_at"] or now
+    # スマホが取り込んで消した指示も、そのあとに作られたlatest.jsonが届くまでは重ね続ける。
+    for name in [n for n, e in known.items() if e["gone_at"] and generated_at[:19] > e["gone_at"]]:
+        del known[name]
+    return [known[name]["command"] for name in sorted(known)]
 
 
 def format_date(saved_at_millis: int) -> str:
@@ -607,10 +365,41 @@ def site_domain(url: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
-def favicon_url(domain: str) -> str:
-    # サイト名(siteName)が入っている記事は全体の1%未満のため、URLから必ず作れる
-    # ドメイン名とファビコンを「どこの記事か」の手がかりにしている。
-    return f"https://www.google.com/s2/favicons?domain={quote(domain)}&sz=64"
+# サイト名(siteName)が入っている記事は全体の1%未満のため、URLから必ず作れるドメイン名とアイコンを
+# 「どこの記事か」の手がかりにしている。アイコンのURLは毎日の巡回(enricher)が集めたもの。
+@st.cache_data(show_spinner=False, max_entries=2)
+def collect_icons(_enrich: dict, stamp: tuple) -> dict[str, str]:
+    icons: dict[str, str] = {}
+    for url, info in _enrich.items():
+        if info.get("icon"):
+            icons.setdefault(site_domain(url), info["icon"])
+    return icons
+
+
+@lru_cache(maxsize=4096)
+def letter_icon(domain: str) -> str:
+    """アイコンの無いサイトに使う、頭文字の札(dataのURL)。色はサイトごとに決まる。"""
+    hue = int(hashlib.md5(domain.encode()).hexdigest(), 16) % 360
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="hsl({hue},35%,42%)"/>'
+        f'<text x="16" y="22.5" font-family="sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#fff">{escape(domain[:1].upper())}</text></svg>'
+    )
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode()
+
+
+def icon_url(domain: str) -> str:
+    return site_icons.get(domain) or letter_icon(domain)
+
+
+# 記事の中身と関係なく、どこから来たかを表すだけの目印。enricher/enrich.py とそろえる。
+TRACKING_PARAMS = re.compile(r"(utm_[^=]*|source_utm|ref|ncid|gclid|fbclid|yclid|mc_cid|mc_eid)(=.*)?", re.IGNORECASE)
+
+
+def without_tracking(url: str) -> str:
+    """`?ref=rss` のような目印を外したURL。保存版が、外したURLの方にだけあることがある。"""
+    parts = urlsplit(url)
+    kept = [p for p in parts.query.split("&") if p and not TRACKING_PARAMS.fullmatch(p)]
+    return urlunsplit(parts._replace(query="&".join(kept)))
 
 
 def wayback_url(url: str, saved_at_millis: int) -> str:
@@ -652,6 +441,15 @@ def fold(text: str) -> str:
     return unicodedata.normalize("NFKC", text).lower().translate(KATAKANA_TO_HIRAGANA)
 
 
+def word_hit(word: str, haystack: str) -> bool:
+    """部分一致。ただし短い英字の語は、「AI」が「mail」に当たるような無関係な一致を外す。"""
+    if word.isascii() and word.isalpha() and len(word) <= 3:
+        # 3文字は語の先頭だけを見る(「mac」で「MacBook」も探せるように)。
+        tail = r"(?![a-z])" if len(word) <= 2 else ""
+        return re.search(rf"(?<![a-z]){word}{tail}", haystack) is not None
+    return word in haystack
+
+
 def matches_words(a: dict, info: dict, words: list[str]) -> bool:
     """検索語をすべて含むか。題名・要約・説明文・タグ・サイト名・ドメインを見る。"""
     haystack = fold(" ".join([
@@ -659,7 +457,7 @@ def matches_words(a: dict, info: dict, words: list[str]) -> bool:
         a.get("siteName") or "", site_domain(a["url"]), *a.get("tags", []),
     ]))
     for word in words:
-        if word in haystack:
+        if word_hit(word, haystack):
             continue
         # URL全体は雑音が多いので、「/」を含む語(URLを貼り付けたとき)だけ照らす。
         if "/" in word and re.sub(r"^https?://(www\.)?", "", word) in fold(unquote(a["url"])):
@@ -682,7 +480,7 @@ def text_width(text: str) -> float:
 
 # カードの題名・説明の1行に入る幅の目安(1440px幅・4列のとき)。
 TITLE_LINE_WIDTH = 44
-TEXT_LINE_WIDTH = 50
+TEXT_LINE_WIDTH = 48
 
 
 def card_size(a: dict, text: str, image: str | None) -> int:
@@ -699,7 +497,9 @@ def article_link(a: dict, info: dict) -> str:
     """記事を新しいタブで開く<a>の属性。リンク切れなら、Wayback Machineの保存版へ飛ばす。"""
     if not is_web_url(a["url"]):
         return ""  # javascript: などをリンクにしない(題名は出るが押せない)
-    href = wayback_url(a["url"], a["savedAt"]) if info.get("dead") else a["url"]
+    href = a["url"]
+    if info.get("dead"):
+        href = wayback_url(without_tracking(href) if info.get("archivedClean") else href, a["savedAt"])
     return f'href="{escape(href)}" target="_blank" rel="noopener noreferrer"'
 
 
@@ -736,7 +536,7 @@ def picture_html(a: dict, info: dict, css_class: str, link: str) -> str:
     image = info.get("image")
     img = f'<img src="{escape(image)}" alt="" loading="lazy" referrerpolicy="no-referrer">' if image else ""
     domain = site_domain(a["url"])
-    icon = f"url({favicon_url(domain)})" if domain else "none;--icon-bg:transparent"
+    icon = f"url('{escape(icon_url(domain))}')" if domain else "none;--icon-bg:transparent"
     return f'<a class="{css_class}" {link} tabindex="-1" aria-hidden="true" style="--icon:{icon}">{img}</a>'
 
 
@@ -747,11 +547,12 @@ def row_html(a: dict, info: dict, text: str, mark_year: bool) -> str:
     site = escape(a.get("siteName") or site_domain(a["url"]))
     dead = dead_html(info, link)
     raw = " sb-raw" if is_raw_url(a["title"]) else ""
+    fav = '<span class="sb-fav" title="お気に入り">★</span>' if a.get("isFavorite") else ""
     desc = f'<div class="sb-desc">{escape(text)}</div>' if text else ""
     return one_line(
         f'<div class="sb-row{" sb-tall" if text or info.get("image") else ""}"><div class="sb-date">{date_html}</div>'
         f'{picture_html(a, info, "sb-slot", link)}'
-        f'<div style="min-width:0"><div class="sb-line"><a class="sb-name{raw}" {link}>{escape(display_title(a))}</a>{dead}</div>{desc}'
+        f'<div style="min-width:0"><div class="sb-line"><a class="sb-name{raw}" {link}>{escape(display_title(a))}</a>{fav}{dead}</div>{desc}'
         f'<div class="sb-under"><span class="sb-from">{site}</span><span>{saved}</span>{dead}</div></div>'
         f'<div class="sb-from">{site}</div></div>'
     )
@@ -771,8 +572,10 @@ def card_html(a: dict, info: dict, size: int, text: str, folder_name: str | None
         parts.append(f'<div class="sb-text sb-l{lines}">{escape(text)}</div>')
     parts.append('<div class="sb-meta">')
     if domain:
-        parts.append(f'<img src="{favicon_url(domain)}" alt="" referrerpolicy="no-referrer"><span class="sb-site">{escape(a.get("siteName") or domain)}</span>')
+        parts.append(f'<img src="{escape(icon_url(domain))}" style="--letter:url({letter_icon(domain)})" alt="" loading="lazy" referrerpolicy="no-referrer"><span class="sb-site">{escape(a.get("siteName") or domain)}</span>')
     parts.append(f'<span>{format_date(a["savedAt"])}</span>')
+    if a.get("isFavorite"):
+        parts.append('<span class="sb-fav" title="お気に入り">★</span>')
     if folder_name:
         parts.append(f'<span class="sb-folder">{escape(folder_name)}</span>')
     parts.append(dead_html(info, link))
@@ -784,10 +587,11 @@ def card_html(a: dict, info: dict, size: int, text: str, folder_name: str | None
 
 backup, source = load_data()
 enrich = load_enrich(source)
+site_icons = collect_icons(enrich, (len(enrich), max((e.get("checkedAt", "") for e in enrich.values()), default="")))
 
 for key, default in (
-    ("pending_moves", {}),
-    ("pending_deletes", set()),
+    ("pending", {}),
+    ("new_folders", []),
     ("confirm_delete_id", None),
     ("save_url_input_seq", 0),
     ("page", 1),
@@ -803,14 +607,14 @@ def save_url(url: str) -> bool:
     if len(url) > 4000 or not is_web_url(url):
         notify("warning", "http:// または https:// で始まるURLを入力してください")
         return False
-    if not queue_command({"type": "save", "url": url}):
+    if not send_commands([{"type": "save", "url": url}]):
         return False
     notify("success", f"保存の指示を送信しました: `{url}`  \n次にスマホでAB Scrapbookを開くと取り込まれます。")
     # 保存成功のたびに入力欄のキーを変えて別の部品扱いにする。同じキーのまま値を消すだけだと、
     # ブラウザ側に残った入力値が復元されて消えないことがあるため。
     st.session_state["save_url_input_seq"] += 1
     # クエリパラメータも消して、リロードしても同じURLが二重に保存されないようにする。
-    for key in ("action", "url"):
+    for key in ("action", "url", "k"):
         st.query_params.pop(key, None)
     return True
 
@@ -829,38 +633,134 @@ def request_close_popover() -> None:
     st.session_state["_close_popover_seq"] = st.session_state["_close_popover"]
 
 
-def article_url(article_id: int) -> str | None:
-    """指示に添えるURL。端末を入れ直すと記事のidが変わるので、スマホ側はidとURLの両方が合うときだけ適用する。"""
-    return next((a["url"] for a in arts if a["id"] == article_id), None)
+def article_command(kind: str, a: dict, **fields) -> dict:
+    """記事への指示。端末を入れ直すと記事のidが変わるので、スマホ側はidとURLの両方が合うときだけ適用する。"""
+    return {"type": kind, "articleId": a["id"], "url": a["url"], **fields}
+
+
+def set_pending(article_id: int, field: str, value) -> None:
+    """送った変更を、このセッションの一覧に重ねる。元の値も覚え、スマホ側で値が変わったら重ねるのをやめる。"""
+    original = raw_articles[article_id].get(field) if article_id in raw_articles else None
+    st.session_state.pending.setdefault(article_id, {})[field] = (value, original)
+
+
+def plain(text: str) -> str:
+    """Markdownとして解釈される記号を除く(通知や部品の名前用)。"""
+    return " ".join(re.sub(r"[\[\]*_`:$~<>#\\]", " ", text).split())
 
 
 def plain_title(a: dict, limit: int) -> str:
-    """Markdownとして解釈される記号を除いた短い題名(通知や部品の名前用)。"""
-    title = " ".join(re.sub(r"[\[\]*_`:$~<>#\\]", " ", display_title(a)).split())
+    title = plain(display_title(a))
     return title if len(title) <= limit else title[:limit] + "…"
 
 
-def do_move(article_id: int, target_key) -> bool:
-    target_collection_id = None if target_key == FOLDER_UNCLASSIFIED else target_key
-    command = {"type": "move", "articleId": article_id, "url": article_url(article_id), "collectionId": target_collection_id}
-    if not queue_command(command):
+def folder_target(folder_key) -> dict:
+    """指示の中での移動先の書き方。"""
+    if isinstance(folder_key, str) and folder_key.startswith(FOLDER_NEW_PREFIX):
+        return {"collectionId": None, "collectionName": folder_key[len(FOLDER_NEW_PREFIX):]}
+    return {"collectionId": None if folder_key == FOLDER_UNCLASSIFIED else folder_key}
+
+
+def send_moves(targets: list[tuple[dict, object]]) -> bool:
+    """[(記事, 移動先)] をまとめて送る。"""
+    if not send_commands([article_command("move", a, **folder_target(key)) for a, key in targets]):
         return False
-    article = next(a for a in arts if a["id"] == article_id)
-    title = plain_title(article, 20)
-    # 直前の1件だけ「元に戻す」で取り消せるようにする(元のフォルダへの移動をもう一度送る)。
-    st.session_state["last_move"] = (article_id, current_folder(article))
-    original = next((a.get("collectionId") for a in backup["articles"] if a["id"] == article_id), None)
-    st.session_state.pending_moves[article_id] = (target_collection_id, original)
+    for a, key in targets:
+        set_pending(a["id"], "collectionId", None if key == FOLDER_UNCLASSIFIED else key)
     st.session_state.confirm_delete_id = None
     request_close_popover()
-    st.toast(f"「{title}」を{folder_names.get(target_key, '?')}へ移しました", icon=":material/drive_file_move:")
     return True
 
 
-def undo_move() -> None:
-    article_id, folder_key = st.session_state["last_move"]
-    if any(a["id"] == article_id for a in arts) and do_move(article_id, folder_key):
-        st.session_state.pop("last_move")
+def do_move(article_ids: list[int], target_key) -> bool:
+    targets = [(arts_by_id[i], target_key) for i in article_ids if i in arts_by_id and current_folder(arts_by_id[i]) != target_key]
+    if not targets:
+        return True
+    before = [(a["id"], current_folder(a)) for a, _key in targets]
+    if not send_moves(targets):
+        return False
+    # 直前の操作だけ「元に戻す」で取り消せるようにする(元のフォルダへの移動をもう一度送る)。
+    st.session_state["last_action"] = {"kind": "move", "before": before}
+    what = f"「{plain_title(targets[0][0], 20)}」" if len(targets) == 1 else f"{len(targets)}件"
+    say(f"{what}を{folder_names.get(target_key, '?')}へ移しました", icon=":material/drive_file_move:")
+    return True
+
+
+def undo_last() -> None:
+    action = st.session_state["last_action"]
+    if action["kind"] == "move":
+        targets = [(arts_by_id[i], key) for i, key in action["before"] if i in arts_by_id]
+        if targets and not send_moves(targets):
+            return
+        say("移動を元に戻しました", icon=":material/undo:")
+    else:
+        if not undo_delete(action):
+            return
+    st.session_state.pop("last_action")
+
+
+def undo_delete(action: dict) -> bool:
+    """送った削除の指示を消す。スマホが既に取り込んでいたら、ゴミ箱から戻す指示を送る。"""
+    try:
+        missing = commit_files(inbox_cfg(), {p: None for p, _a in action["sent"]}, "ダッシュボードからの指示の取り消し")
+    except Exception as e:
+        notify("error", f"削除を取り消せませんでした({error_text(e)})。少しおいてもう一度お試しください")
+        return False
+    for path, a in action["sent"]:
+        if path not in missing:
+            inbox_store()["commands"].pop(path.rsplit("/", 1)[1], None)
+            st.session_state.pending.get(a["id"], {}).pop("deleted", None)
+    late = [a for path, a in action["sent"] if path in missing]
+    if not late:
+        say("削除を取り消しました", icon=":material/undo:")
+    elif "restore" in phone_commands:
+        return restore_articles(late)
+    else:
+        notify("warning", f"{len(late)}件はスマホに取り込み済みです。スマホのゴミ箱から戻してください")
+    return True
+
+
+def restore_articles(items: list[dict]) -> bool:
+    if not send_commands([article_command("restore", a) for a in items]):
+        return False
+    st.session_state.setdefault("restored", set()).update(a["id"] for a in items)
+    what = f"「{plain_title(items[0], 20)}」" if len(items) == 1 else f"{len(items)}件"
+    say(f"{what}をゴミ箱から戻します。次にスマホが取り込むと一覧に出ます", icon=":material/undo:")
+    return True
+
+
+def set_tags(a: dict, tags: list[str]) -> bool:
+    tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
+    if tags != a.get("tags", []):
+        if not send_commands([article_command("setTags", a, tags=tags)]):
+            return False
+        set_pending(a["id"], "tags", tags)
+        say(f"「{plain_title(a, 20)}」のタグを変えました", icon=":material/sell:")
+    return True
+
+
+def toggle_favorite(article_id: int) -> None:
+    a = arts_by_id.get(article_id)
+    if a is None:
+        return
+    value = not a.get("isFavorite")
+    if send_commands([article_command("setFavorite", a, value=value)]):
+        set_pending(article_id, "isFavorite", value)
+        request_close_popover()
+        say(f"「{plain_title(a, 20)}」をお気に入り{'に加えました' if value else 'から外しました'}", icon=":material/star:")
+
+
+def create_folder() -> None:
+    name = " ".join(st.session_state.get("new_folder_name", "").split())
+    if not name:
+        notify("warning", "フォルダの名前を入力してください")
+    elif name in folder_names.values():
+        notify("warning", f"「{plain(name)}」というフォルダは既にあります")
+    elif send_commands([{"type": "createCollection", "name": name}]):
+        st.session_state.new_folders.append(name)
+        st.session_state["new_folder_name"] = ""
+        request_close_popover()
+        say(f"フォルダ「{plain(name)}」を作りました", icon=":material/create_new_folder:")
 
 
 def on_move_select(article_id: int, current_key) -> None:
@@ -868,7 +768,7 @@ def on_move_select(article_id: int, current_key) -> None:
     # 送信に失敗したら、選択表示だけ変わったままにならないよう元のフォルダに戻す。
     widget_key = f"move_{article_id}"
     target_key = st.session_state[widget_key]
-    if target_key != current_key and not do_move(article_id, target_key):
+    if target_key != current_key and not do_move([article_id], target_key):
         st.session_state[widget_key] = current_key
 
 
@@ -877,18 +777,23 @@ def current_folder(a: dict):
 
 
 def on_drag_move() -> None:
-    """DRAG_JS が隠し入力欄に書いた「記事ID:しおりの番号:連番」を読んで移動する。"""
-    parts = st.session_state.get("drag_move", "").split(":")
+    """drag.js が隠し入力欄に書いた「記事ID:しおりの番号:連番」の並びを読んで移動する。
+
+    送信中に続けてドラッグすると、Streamlitは途中の値を飛ばして最後の値だけを渡す。そのため欄には
+    直近の数件がいつも入っていて、こちらで処理済みの連番を飛ばす。
+    """
+    entries = st.session_state.get("drag_move", "")
     st.session_state["drag_move"] = ""
-    try:
-        article_id, index = int(parts[0]), int(parts[1])
-        target_key = folder_options[index]
-    except (ValueError, IndexError):
-        return
-    article = next((a for a in arts if a["id"] == article_id), None)
-    if article is None or index < 1 or target_key == current_folder(article):
-        return
-    do_move(article_id, target_key)
+    for entry in entries.split(","):
+        try:
+            article_id, index, seq = (int(x) for x in entry.split(":"))
+        except ValueError:
+            continue
+        if seq <= st.session_state.get("_drag_seq", 0) or not 1 <= index < len(folder_options):
+            continue
+        # 送れなかった分も処理済みにする(失敗は通知で伝わる。次のドラッグのついでに動くと驚くため)。
+        st.session_state["_drag_seq"] = seq
+        do_move([article_id], folder_options[index])
 
 
 def ask_delete(article_id: int) -> None:
@@ -906,29 +811,63 @@ def is_confirming_delete(article_id: int) -> bool:
     return st.session_state.confirm_delete_id == article_id and time.time() - asked_at < CONFIRM_TIMEOUT_SEC
 
 
-def on_delete_click(article_id: int) -> None:
+def on_delete_click(article_id, delete=None) -> None:
     # 放置している間は画面が描き直されず確認ボタンが残るので、期限は押されたときにも確かめる。
     if not is_confirming_delete(article_id):
         ask_delete(article_id)
     # 「削除」と確認は同じ場所に出るので、ダブルクリックで確認まで通り抜けないようにする。
     elif time.time() - st.session_state["_confirm_asked_at"] >= CONFIRM_MIN_SEC:
-        do_delete(article_id)
+        delete() if delete else do_delete([article_id])
 
 
-def do_delete(article_id: int) -> None:
-    if queue_command({"type": "delete", "articleId": article_id, "url": article_url(article_id)}):
-        st.session_state.pending_deletes.add(article_id)
-        if st.session_state.get("last_move", (None,))[0] == article_id:
-            st.session_state.pop("last_move")
-        st.session_state.confirm_delete_id = None
-        st.session_state["_deleted_at"] = time.time()
-        request_close_popover()
-        title = next((plain_title(a, 20) for a in arts if a["id"] == article_id), "")
-        st.toast(f"「{title}」を削除しました(スマホのゴミ箱から戻せます)", icon=":material/delete:")
+def do_delete(article_ids: list[int]) -> bool:
+    items = [arts_by_id[i] for i in article_ids if i in arts_by_id]
+    paths = send_commands([article_command("delete", a) for a in items]) if items else None
+    if not paths:
+        return False
+    for a in items:
+        set_pending(a["id"], "deleted", True)
+    st.session_state["last_action"] = {"kind": "delete", "sent": list(zip(paths, items))}
+    st.session_state.confirm_delete_id = None
+    st.session_state["_deleted_at"] = time.time()
+    request_close_popover()
+    what = f"「{plain_title(items[0], 20)}」" if len(items) == 1 else f"{len(items)}件"
+    say(f"{what}を削除しました", icon=":material/delete:")
+    return True
+
+
+# ---- 台帳での複数選択 ----
+
+def selected_ids() -> list[int]:
+    return [a["id"] for a in page_articles if st.session_state.get(f"sel_{a['id']}")]
+
+
+def select_page(checked: bool) -> None:
+    for a in page_articles:
+        st.session_state[f"sel_{a['id']}"] = checked
+    st.session_state["select_all"] = checked
+
+
+def on_bulk_move() -> None:
+    target_key = st.session_state["bulk_target"]
+    st.session_state["bulk_target"] = None
+    if target_key is not None and do_move(selected_ids(), target_key):
+        select_page(False)
+
+
+def on_bulk_delete() -> None:
+    ids = selected_ids()
+    # 選び直したら確認からやり直すよう、確認の相手に選んだ記事を含める。
+    on_delete_click(("bulk", *ids), lambda: do_delete(ids) and select_page(False))
+
+
+def open_dialog(name: str, article_id: int | None = None) -> None:
+    # ここでは「⋯」の窓を閉じる合図を送らない(小窓まで閉じてしまう)。重なる分はtheme.cssで隠す。
+    st.session_state["_dialog"] = (name, article_id)
 
 
 def clear_filters() -> None:
-    st.session_state.update(query="", selected_tags=[], selected_year=0, link_state=LINK_ANY)
+    st.session_state.update(query="", selected_tags=[], selected_year=0, link_state=LINK_ANY, only_favorite=False)
 
 
 def search_all_folders() -> None:
@@ -963,38 +902,84 @@ prefill_url = qp.get("url", "").strip() if qp.get("action") == "save" else ""
 
 # 自動保存は1つのURLにつき1回だけ試みる。送信に失敗しても再実行のたびに送り直さないよう
 # 試行済みとして記録し、URLは入力欄に残して「保存する」ボタンで手動で再送できるようにする。
+# Secretsの`[bookmarklet]`に合言葉(key)があるときは、`&k=`が一致したときだけ自動保存する
+# (ほかのサイトのリンクから勝手に保存させられないように)。
+def bookmarklet_allowed() -> bool:
+    try:
+        key = str(st.secrets["bookmarklet"]["key"]).strip()
+    except Exception:
+        return True
+    return not key or hmac.compare_digest(key.encode(), qp.get("k", "").encode())
+
+
 if prefill_url and st.session_state.get("auto_save_tried") != prefill_url:
     st.session_state["auto_save_tried"] = prefill_url
-    if save_url(prefill_url):
+    if not bookmarklet_allowed():
+        notify("warning", "合言葉が合わないため、自動では保存しませんでした。保存するときは、URLを確かめて「保存する」を押してください。")
+    elif save_url(prefill_url):
         prefill_url = ""
     elif is_web_url(prefill_url):
         notify("warning", "ブックマークレットから開いたURLの自動保存に失敗しました。「保存する」で再送できます。")
 
 
-# 移動・削除の指示はまだGitHub上のlatest.jsonには反映されない(スマホが次に起動したときに反映される
-# ため)。送信直後から一覧に反映して見えるよう、このセッション内だけで見た目上の状態を上書きする。
-def effective_articles(data: dict) -> list[dict]:
-    # 送ったあとで元データのフォルダが変わったら(スマホに反映された、スマホで別に動かした)、上書きをやめる。
-    raw = {a["id"]: a.get("collectionId") for a in data["articles"]}
-    moves = {i: v for i, v in st.session_state.pending_moves.items() if i in raw and raw[i] == v[1]}
-    st.session_state.pending_moves = moves
-    st.session_state.pending_deletes &= raw.keys()
-    deletes = st.session_state.pending_deletes  # session_stateの読み出しは遅いので、ループの外で1回だけ
-    result = []
-    for a in data["articles"]:
-        if a["id"] in deletes:
-            continue
-        collection_id = moves[a["id"]][0] if a["id"] in moves else a.get("collectionId")
-        result.append({**a, "collectionId": collection_id})
+# 指示はまだlatest.jsonには反映されていない(スマホが取り込んだときに反映される)ので、送った内容を一覧に重ねて見せる。
+# まず未処理の指示(再読み込みしても残る)、次にこのセッションで送った分(直前の操作がすぐ反映される)の順に重ねる。
+raw_articles: dict[int, dict] = {a["id"]: a for a in backup["articles"]}
+# スマホが対応している命令。古い版に、知らない命令を送らないようにするため、書き出しに載っているものだけを使う。
+phone_commands = set(backup.get("commands", []))
+
+COMMAND_FIELDS = {"move": "collectionId", "delete": "deleted", "setTags": "tags", "setFavorite": "isFavorite"}
+
+
+def command_value(command: dict):
+    if command["type"] == "move":
+        name = command.get("collectionName")
+        return FOLDER_NEW_PREFIX + name if name else command.get("collectionId")
+    return {"delete": True, "setTags": command.get("tags"), "setFavorite": command.get("value")}[command["type"]]
+
+
+pending_list = pending_commands(str(backup.get("generatedAt", "")))
+new_folder_names = [c["name"] for c in pending_list if c.get("type") == "createCollection" and c.get("name")]
+
+
+def effective_articles() -> list[dict]:
+    changes: dict[int, dict] = {}
+    for command in pending_list:
+        article = raw_articles.get(command.get("articleId"))
+        # スマホ側と同じく、URLの合わない指示は別の記事へのものとみなす。
+        if command.get("type") in COMMAND_FIELDS and article and command.get("url", article["url"]) == article["url"]:
+            changes.setdefault(article["id"], {})[COMMAND_FIELDS[command["type"]]] = command_value(command)
+    # 送ったあとで元データの値が変わったら(スマホに反映された、スマホで別に変えた)、重ねるのをやめる。
+    pending = {
+        i: kept for i, fields in st.session_state.pending.items()
+        if i in raw_articles and (kept := {f: v for f, v in fields.items() if raw_articles[i].get(f) == v[1]})
+    }
+    st.session_state.pending = pending
+    for i, fields in pending.items():
+        changes.setdefault(i, {}).update({f: v[0] for f, v in fields.items()})
+    result = [
+        {**a, "collectionId": a.get("collectionId"), **changes.get(a["id"], {})}
+        for a in backup["articles"] if not changes.get(a["id"], {}).get("deleted")
+    ]
     result.sort(key=lambda a: a["savedAt"], reverse=True)
     return result
 
 
-arts = effective_articles(backup)
+arts = effective_articles()
 
 folder_names: dict = {FOLDER_ALL: "すべて", FOLDER_UNCLASSIFIED: "未分類"}
 for c in backup["collections"]:
     folder_names[c["id"]] = c["name"]
+folder_ids = {name: key for key, name in folder_names.items()}
+for name in dict.fromkeys(new_folder_names + st.session_state.new_folders):
+    if name not in folder_ids:
+        folder_names[FOLDER_NEW_PREFIX + name] = name
+# スマホが新しいフォルダを取り込むと本物のidが付くので、名前で指していた記事を付け替える。
+for a in arts:
+    key = a["collectionId"]
+    if isinstance(key, str) and key not in folder_names:
+        a["collectionId"] = folder_ids.get(key[len(FOLDER_NEW_PREFIX):])
+arts_by_id = {a["id"]: a for a in arts}
 folder_options = list(folder_names)
 
 folder_counts = {k: 0 for k in folder_options}
@@ -1004,108 +989,6 @@ for a in arts:
     folder_counts[a["collectionId"] if a["collectionId"] in folder_counts else FOLDER_UNCLASSIFIED] += 1
     for t in a.get("tags", []):
         tag_counts[t] = tag_counts.get(t, 0) + 1
-
-
-# 記事のカード(行)を上のしおりへドラッグして移動する。Streamlitにはドラッグの部品が無いため、
-# 親ドキュメントで操作を受け取り、結果を隠し入力欄(drag_move)に書き込んでPython側へ渡す。
-# 書き込み用トークンはブラウザに渡らず、送信はいつもどおりサーバー側のdo_moveが行う。
-# iframeが作り直されたときに二重に反応しないよう、前回の登録を外してから付け直す。
-DRAG_JS = """
-<script>
-(function () {
-  var win = window.parent, doc = win.document, root = doc.documentElement;
-  if (win.__sbDragCleanup) { try { win.__sbDragCleanup(); } catch (e) {} }
-  var item = null, ghost = null, seq = Date.now();
-  // Streamlitの画面は英語(lang="en")扱いなので、読み上げのために日本語と示す。
-  root.lang = 'ja';
-  // 見えない受け渡し用の欄とこのiframeには、Tabキーで止まらないようにする。
-  var sink = doc.querySelector('.st-key-drag_move input');
-  if (sink) { sink.tabIndex = -1; sink.setAttribute('aria-hidden', 'true'); }
-  if (window.frameElement) { window.frameElement.tabIndex = -1; }
-  var ITEM = '[class*="st-key-card"], [class*="st-key-row_"]';
-  function closest(target, selector) { return target && target.closest ? target.closest(selector) : null; }
-  function tabs() { return Array.prototype.slice.call(doc.querySelectorAll('.st-key-cover_tabs [data-baseweb="radio"]')); }
-  // しおりの隙間や切れ込みの上でも、すぐ隣(6pxまで)のしおりに落とせるようにする。
-  function tabAt(e) {
-    if (!closest(e.target, '.st-key-cover_tabs')) { return null; }
-    return tabs().filter(function (t) {
-      var b = t.getBoundingClientRect(), m = 6;
-      return t.classList.contains('sb-droppable') && e.clientX >= b.left - m && e.clientX <= b.right &&
-        e.clientY >= b.top - m && e.clientY <= b.bottom + m;
-    })[0] || null;
-  }
-  function mark(tab) { tabs().forEach(function (t) { t.classList.toggle('sb-over', t === tab); }); }
-  function articleId(el) { var m = /st-key-(?:card\\d|row)_(\\d+)/.exec(el.className); return m && m[1]; }
-  function makeGhost(el) {
-    var wrap = doc.createElement('div'), chip = doc.createElement('div'), name = doc.createElement('span');
-    wrap.className = 'sb-ghost'; chip.className = 'sb-ghost-chip';
-    // 読み込めている画像だけを使い、無ければサイトのアイコンにする。
-    var img = Array.prototype.slice.call(el.querySelectorAll('.sb-pic img, .sb-slot img, .sb-meta img'))
-      .filter(function (i) { return i.complete && i.naturalWidth > 0; })[0];
-    if (img) {
-      var small = img.cloneNode(); small.removeAttribute('loading');
-      if (img.closest('.sb-meta')) { small.className = 'sb-ghost-icon'; }
-      chip.appendChild(small);
-    }
-    var title = el.querySelector('.sb-title, .sb-name');
-    name.textContent = title ? title.textContent : '';
-    chip.appendChild(name); wrap.appendChild(chip); doc.body.appendChild(wrap);
-    return wrap;
-  }
-  function onDown(e) {
-    var el = closest(e.target, ITEM);
-    // 入力欄やボタンの上から始めた操作は、ドラッグにしない。
-    if (el) { el.draggable = !closest(e.target, 'button, input, [data-baseweb="select"]'); }
-  }
-  function onStart(e) {
-    var el = closest(e.target, ITEM);
-    if (!el || !articleId(el)) { return; }
-    item = el;
-    e.dataTransfer.effectAllowed = 'move';
-    e.dataTransfer.setData('text/plain', articleId(el));
-    // カードのままだと大きくてしおりが隠れるので、小さな札に替える。札の左上の余白の角を
-    // ポインタに合わせ、札がポインタの右下に来るようにする(狙う場所を隠さないため)。
-    ghost = makeGhost(el);
-    e.dataTransfer.setDragImage(ghost, 0, 0);
-    // dragstartの最中に見た目を変えるとChromeがドラッグを取り消すことがあるので、一拍おく。
-    win.setTimeout(function () {
-      if (!item) { return; }
-      root.classList.add('sb-dragging'); item.classList.add('sb-dragged');
-      // 「すべて」(先頭)と、いま開いているフォルダには落とせない。
-      tabs().forEach(function (t, i) { t.classList.toggle('sb-droppable', i > 0 && !t.querySelector('input').checked); });
-    }, 0);
-  }
-  function onOver(e) {
-    if (!item) { return; }
-    var tab = tabAt(e); mark(tab);
-    if (tab) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }
-  }
-  function finish() {
-    if (ghost) { ghost.remove(); ghost = null; }
-    root.classList.remove('sb-dragging');
-    if (item) { item.classList.remove('sb-dragged'); item.draggable = false; }
-    tabs().forEach(function (t) { t.classList.remove('sb-over', 'sb-droppable'); });
-    item = null;
-  }
-  function onDrop(e) {
-    if (!item) { return; }
-    var tab = tabAt(e), id = articleId(item), index = tabs().indexOf(tab);
-    if (tab) { e.preventDefault(); }
-    finish();
-    var input = doc.querySelector('.st-key-drag_move input');
-    if (!tab || !input) { return; }
-    // Reactに変更として気づかせるため、標準のsetterで書いてからinputイベントを送る。
-    Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value').set.call(input, id + ':' + index + ':' + (++seq));
-    input.dispatchEvent(new win.Event('input', { bubbles: true }));
-    // st.text_inputは、欄からフォーカスが外れたときに値を確定してPython側へ送る。
-    win.setTimeout(function () { input.dispatchEvent(new win.FocusEvent('focusout', { bubbles: true })); }, 50);
-  }
-  var events = [['pointerdown', onDown], ['dragstart', onStart], ['dragover', onOver], ['drop', onDrop], ['dragend', finish]];
-  events.forEach(function (x) { doc.addEventListener(x[0], x[1], true); });
-  win.__sbDragCleanup = function () { finish(); events.forEach(function (x) { doc.removeEventListener(x[0], x[1], true); }); };
-})();
-</script>
-"""
 
 
 # ---- 表紙 ----
@@ -1124,6 +1007,13 @@ with st.container(key="cover_top", horizontal=True):
         label_visibility="collapsed",
     )
     st.button("保存する", key="save_button", on_click=on_save_click, args=(url_input_key,))
+    if phone_commands & {"createCollection", "restore"}:
+        with st.popover("フォルダを作る・ゴミ箱", icon=":material/more_horiz:"):
+            if "createCollection" in phone_commands:
+                st.text_input("新しいフォルダ", key="new_folder_name", placeholder="フォルダの名前", max_chars=40)
+                st.button("フォルダを作る", key="create_folder", use_container_width=True, on_click=create_folder)
+            if "restore" in phone_commands:
+                st.button("ゴミ箱を開く", key="open_trash", use_container_width=True, on_click=open_dialog, args=("trash",))
     st.radio("配色", options=["ライト", "ダーク"], key="theme_mode", horizontal=True, label_visibility="collapsed")
 
 with st.container(key="cover_tabs"):
@@ -1138,9 +1028,9 @@ with st.container(key="cover_tabs"):
         label_visibility="collapsed",
     )
 
-# DRAG_JSの書き込み先。画面には見せない。
+# drag.jsの書き込み先。画面には見せない。
 st.text_input("ドラッグ移動の受け取り", key="drag_move", label_visibility="collapsed", on_change=on_drag_move)
-components.html(DRAG_JS, height=0)
+run_js("drag.js")
 
 with st.container(key="notices"):
     if source != "GitHub":
@@ -1148,6 +1038,7 @@ with st.container(key="notices"):
             f"現在は{source}を表示しています。本番の記事を出すには、GitHub連携の設定(secrets)が必要です。"
             "詳しくは「デプロイ手順.md」を参照してください。"
         )
+    flush_toasts()
     for kind, text in st.session_state.pop("notices", []):
         {"error": st.error, "warning": st.warning, "success": st.success}[kind](text, icon=NOTICE_ICONS[kind])
 
@@ -1178,8 +1069,9 @@ tag_options = sorted(tag_counts, key=lambda t: (-folder_tag_counts[t], -tag_coun
 bar = st.container(key="bar", horizontal=True)
 with bar:
     count_slot = st.empty()  # 件数は絞り込みの結果が出てから入れる
-    if "last_move" in st.session_state:
-        st.button("移動を元に戻す", key="undo", on_click=undo_move)
+    if "last_action" in st.session_state:
+        undo_label = "移動を元に戻す" if st.session_state["last_action"]["kind"] == "move" else "削除を取り消す"
+        st.button(undo_label, key="undo", on_click=undo_last)
     st.session_state["selected_tags"] = [t for t in st.session_state.get("selected_tags", []) if t in tag_counts]
     selected_tags = st.multiselect(
         "タグ",
@@ -1216,6 +1108,9 @@ with bar:
         link_state = st.selectbox(
             "リンクの状態", options=[LINK_ANY, LINK_DEAD, LINK_GONE, LINK_OK], key="link_state", label_visibility="collapsed"
         )
+    only_favorite = False
+    if "setFavorite" in phone_commands:
+        only_favorite = st.checkbox("★ お気に入り", key="only_favorite")
     sort_order = st.radio(
         "並び順",
         options=["新しい順", "古い順", "シャッフル"],
@@ -1247,6 +1142,8 @@ query_words = fold(unquote(query)).split()
 def matches_except_folder(a: dict) -> bool:
     if not matches_link_state(enrich.get(a["url"], {}), link_state):
         return False
+    if only_favorite and not a.get("isFavorite"):
+        return False
     if selected_tags and not set(selected_tags).issubset(set(a.get("tags", []))):
         return False
     if selected_year:
@@ -1271,7 +1168,7 @@ elif sort_order == "シャッフル":
 ARTICLES_PER_PAGE = 50
 filter_key = (
     selected_folder, tuple(sorted(selected_tags)), tuple(query_words),
-    selected_year, selected_month, link_state, sort_order, st.session_state.get("shuffle_seed"),
+    selected_year, selected_month, link_state, only_favorite, sort_order, st.session_state.get("shuffle_seed"),
 )
 if st.session_state.get("_filter_key") != filter_key:
     st.session_state["_filter_key"] = filter_key
@@ -1308,7 +1205,7 @@ if len(hits) > len(visible):
     st.button(f"すべてのフォルダから探す ({len(hits):,}件)", key="search_all", on_click=search_all_folders)
 
 if not visible:
-    filtered = bool(query_words or selected_tags or selected_year or link_state != LINK_ANY)
+    filtered = bool(query_words or selected_tags or selected_year or only_favorite or link_state != LINK_ANY)
     if filtered:
         empty_text = "条件に一致する記事がありません。"
     elif selected_folder == FOLDER_UNCLASSIFIED:
@@ -1320,14 +1217,48 @@ if not visible:
         st.button("絞り込みを解除", key="clear_filters", on_click=clear_filters)
 
 
+# 移動先の候補。同じタグ・同じサイトの、整理済みの記事が多く入っているフォルダを選ぶ。
+# 手元の記事で確かめると、4件に3件は実際の整理先と一致した。外れもあるので、勝手には動かさない。
+SUGGEST_MIN_ARTICLES = 3
+
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def folder_habits(_articles: list[dict], stamp: str) -> tuple[dict, dict]:
+    by_tag: dict[str, Counter] = {}
+    by_site: dict[str, Counter] = {}
+    for a in _articles:
+        if a.get("collectionId") is None:
+            continue
+        for t in a.get("tags", []):
+            by_tag.setdefault(t, Counter())[a["collectionId"]] += 1
+        by_site.setdefault(site_domain(a["url"]), Counter())[a["collectionId"]] += 1
+    return by_tag, by_site
+
+
+def suggest_folder(a: dict):
+    by_tag, by_site = folder_habits(backup["articles"], str(backup.get("generatedAt", "")))
+    votes: Counter = Counter()
+    for counts in [by_tag.get(t) for t in a.get("tags", [])] + [by_site.get(site_domain(a["url"]))]:
+        total = sum(counts.values()) if counts else 0
+        if total >= SUGGEST_MIN_ARTICLES:
+            for key, n in counts.items():
+                votes[key] += n / total
+    best = votes.most_common(1)[0][0] if votes else None
+    return best if best in folder_names else None
+
+
 def render_move_select(a: dict, show_label: bool) -> None:
     current = current_folder(a)
+    suggested = suggest_folder(a) if current == FOLDER_UNCLASSIFIED else None
+    options = move_options
+    if suggested is not None:
+        options = [current, suggested] + [k for k in move_options if k not in (current, suggested)]
     # 選択欄は前の値を覚えているので、ドラッグでの移動やスマホ側の変更に合わせて毎回入れ直す。
     st.session_state[f"move_{a['id']}"] = current
     st.selectbox(
         "フォルダ" if show_label else f"フォルダ: {plain_title(a, 40)}",
-        options=move_options,
-        format_func=lambda k: folder_names.get(k, "?"),
+        options=options,
+        format_func=lambda k: folder_names.get(k, "?") + (" (候補)" if k == suggested else ""),
         key=f"move_{a['id']}",
         label_visibility="visible" if show_label else "collapsed",
         on_change=on_move_select,
@@ -1347,6 +1278,36 @@ def render_delete_button(a: dict) -> None:
     )
 
 
+def render_article_actions(a: dict) -> None:
+    """「⋯」の中の、移動以外の操作。タグとお気に入りは、スマホのアプリが対応しているときだけ出す。"""
+    if "setFavorite" in phone_commands:
+        st.button(
+            "お気に入りから外す" if a.get("isFavorite") else "お気に入りに加える",
+            key=f"fav_{a['id']}", use_container_width=True, on_click=toggle_favorite, args=(a["id"],),
+        )
+    if "setTags" in phone_commands:
+        st.button("タグを編集", key=f"tag_{a['id']}", use_container_width=True, on_click=open_dialog, args=("tags", a["id"]))
+    render_delete_button(a)
+
+
+def render_bulk_bar() -> None:
+    """台帳で選んだ記事をまとめて移動・削除する。長い一覧のどこにいても使えるよう、画面の下に固定する。"""
+    ids = selected_ids()
+    with st.container(key="bulk", horizontal=True):
+        st.session_state["select_all"] = len(ids) == len(page_articles)
+        st.checkbox("このページをすべて選ぶ", key="select_all", on_change=lambda: select_page(st.session_state["select_all"]))
+        st.markdown(f'<div class="sb-count">{len(ids)}件を選択中</div>', unsafe_allow_html=True)
+        st.selectbox(
+            "選んだ記事の移動先", options=move_options, index=None, format_func=lambda k: folder_names.get(k, "?"),
+            placeholder="移動先を選ぶ", key="bulk_target", label_visibility="collapsed", disabled=not ids, on_change=on_bulk_move,
+        )
+        confirming = is_confirming_delete(("bulk", *ids))
+        st.button(
+            f"**本当に{len(ids)}件を削除しますか?**" if confirming else "まとめて削除",
+            key="del_bulk", disabled=not ids, on_click=on_bulk_delete,
+        )
+
+
 def render_wall() -> None:
     with st.container(key="wall"):
         for a in page_articles:
@@ -1360,7 +1321,7 @@ def render_wall() -> None:
                 st.markdown(card_html(a, info, size, text, folder_label), unsafe_allow_html=True)
                 with st.popover(f"移動・削除: {plain_title(a, 40)}", icon=":material/more_horiz:"):
                     render_move_select(a, show_label=True)
-                    render_delete_button(a)
+                    render_article_actions(a)
 
 
 def render_ledger() -> None:
@@ -1373,15 +1334,17 @@ def render_ledger() -> None:
             mark_year = year != previous_year and sort_order != "シャッフル"
             previous_year = year
             with st.container(key=f"row_{a['id']}"):
+                st.checkbox(f"選ぶ: {plain_title(a, 40)}", key=f"sel_{a['id']}", label_visibility="collapsed")
                 st.markdown(row_html(a, info, article_text(a, info), mark_year), unsafe_allow_html=True)
                 render_move_select(a, show_label=False)
-                with st.popover(f"削除: {plain_title(a, 40)}", icon=":material/more_horiz:"):
-                    render_delete_button(a)
+                with st.popover(f"操作: {plain_title(a, 40)}", icon=":material/more_horiz:"):
+                    render_article_actions(a)
 
 
 if page_articles:
     if view_mode == VIEW_LEDGER:
         render_ledger()
+        render_bulk_bar()
     else:
         render_wall()
 
@@ -1389,73 +1352,64 @@ if total_pages > 1:
     render_pager("bottom")
 
 
-# StreamlitにはPython側から画面のスクロール位置を動かすAPIが無いため、高さ0のiframe
-# (components.html)を挿し込み、その中から親ドキュメント(=アプリ本体。srcdocのiframeなので
-# 同一オリジンとして触れる)を操作している。
-# __SEQ__ はページ送りのたびに変わる使い捨ての値。これが無いと生成HTMLが前回と同一になり、
-# Streamlitがiframeを作り直さないため、2回続けてページ送りしたときに2回目が効かない。
-SCROLL_TO_LIST_TOP_JS = """
-<script>
-(function () {
-  var seq = __SEQ__;
-  var parentWin = window.parent;
-  var doc = parentWin.document;
-  var tries = 0;
-  function scrollToListTop() {
-    var anchor = doc.querySelector(".sb-list-top");
-    if (!anchor) {
-      // 描画が終わる前に走ることがあるので、見つかるまで少し待って繰り返す。
-      if (tries++ < 40) { parentWin.setTimeout(scrollToListTop, 50); }
-      return;
-    }
-    // 表紙の上段としおりの行は、画面の幅によって上部に固定表示(sticky)される。
-    // 固定されているものの高さのぶん手前で止めないと、一覧の先頭が隠れてしまう。
-    var offset = 0;
-    [".st-key-cover_top", ".st-key-cover_tabs"].forEach(function (selector) {
-      var part = doc.querySelector(selector);
-      if (part && parentWin.getComputedStyle(part.parentElement).position === "sticky") {
-        offset += part.getBoundingClientRect().height;
-      }
-    });
-    // スクロールしている器はwindowではなくStreamlitの本文領域なので、
-    // アンカーから遡って実際にスクロールできる祖先を探す。
-    var box = anchor.parentElement;
-    while (box && box !== doc.body) {
-      var style = parentWin.getComputedStyle(box);
-      if (/(auto|scroll)/.test(style.overflowY) && box.scrollHeight > box.clientHeight) { break; }
-      box = box.parentElement;
-    }
-    if (box && box !== doc.body) {
-      var top = anchor.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop - offset;
-      box.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
-    } else {
-      var y = anchor.getBoundingClientRect().top + parentWin.scrollY - offset;
-      parentWin.scrollTo({ top: Math.max(0, y), behavior: "smooth" });
-    }
-  }
-  scrollToListTop();
-})();
-</script>
-"""
+# ---- 小窓(タグの編集・ゴミ箱) ----
 
-# 窓の外を押したのと同じ合図を送って、「⋯」の窓を閉じる(Python側から閉じる手段が無いため)。
-CLOSE_POPOVER_JS = """
-<script>
-(function () {
-  var seq = __SEQ__, win = window.parent;
-  ["pointerdown", "mousedown", "mouseup", "click"].forEach(function (type) {
-    win.document.body.dispatchEvent(new win.MouseEvent(type, { bubbles: true }));
-  });
-})();
-</script>
-"""
+def on_save_tags(a: dict) -> None:
+    st.session_state["_tags_saved"] = set_tags(a, st.session_state[f"edit_tags_{a['id']}"])
+
+
+@st.dialog("タグを編集")
+def tags_dialog(a: dict) -> None:
+    st.markdown(f'<div class="sb-text">{escape(display_title(a))}</div>', unsafe_allow_html=True)
+    st.multiselect(
+        "タグ", options=list(dict.fromkeys(a.get("tags", []) + tag_options)), default=a.get("tags", []),
+        key=f"edit_tags_{a['id']}", placeholder="選ぶか、新しいタグを入力", accept_new_options=True,
+    )
+    # 送れなかったときは、編集した内容が消えないよう小窓を開いたままにする。
+    if st.button("保存する", key="save_tags", on_click=on_save_tags, args=(a,)):
+        if st.session_state.pop("_tags_saved", False):
+            st.rerun()
+        flush_toasts()
+
+
+TRASH_SHOWN = 50
+
+
+@st.dialog("ゴミ箱")
+def trash_dialog() -> None:
+    restored = st.session_state.get("restored", set())
+    waiting = {c.get("articleId") for c in pending_list if c.get("type") == "restore"}
+    items = [t for t in backup.get("trash", []) if t["id"] not in restored | waiting]
+    items.sort(key=lambda t: t.get("deletedAt") or 0, reverse=True)
+    if not items:
+        st.markdown('<div class="sb-text">ゴミ箱は空です。</div>', unsafe_allow_html=True)
+        return
+    st.markdown(
+        '<div class="sb-text">スマホのゴミ箱にある記事です。戻すと、次にスマホが取り込んだときに一覧へ出ます。'
+        + (f"新しい{TRASH_SHOWN}件だけ出しています(全{len(items):,}件)。" if len(items) > TRASH_SHOWN else "")
+        + "</div>", unsafe_allow_html=True,
+    )
+    for t in items[:TRASH_SHOWN]:
+        with st.container(key=f"trash_{t['id']}", horizontal=True):
+            st.markdown(f'<div class="sb-name">{escape(display_title(t))}</div>', unsafe_allow_html=True)
+            if st.button("戻す", key=f"restore_{t['id']}", on_click=restore_articles, args=([t],)):
+                open_dialog("trash")  # 続けて戻せるよう、描き直したあとも開いておく
+                st.rerun()
+
+
+dialog, dialog_id = st.session_state.pop("_dialog", (None, None))
+if dialog == "trash":
+    trash_dialog()
+elif dialog == "tags" and dialog_id in arts_by_id:
+    tags_dialog(arts_by_id[dialog_id])
+
 
 close_seq = st.session_state.pop("_close_popover", None)
 if close_seq is not None:
-    components.html(CLOSE_POPOVER_JS.replace("__SEQ__", str(close_seq)), height=0)
+    run_js("close_popover.js", close_seq)
 
 # ページ送りの直後だけ、記事一覧の先頭までスクロールし直す。すべて描画し終えてから
 # 動かしたいので、スクリプトの最後で呼ぶ。
 scroll_seq = st.session_state.pop("_scroll_to_list_top", None)
 if scroll_seq is not None:
-    components.html(SCROLL_TO_LIST_TOP_JS.replace("__SEQ__", str(scroll_seq)), height=0)
+    run_js("scroll_to_list_top.js", scroll_seq)

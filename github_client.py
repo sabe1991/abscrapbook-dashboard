@@ -1,8 +1,8 @@
 """GitHub Contents API の薄いラッパー(Python版)。
 
 Android側の`GitHubContentsClient.kt`(ABScrapbookリポジトリ)と同じ考え方で、
-このダッシュボードが使う分だけ(単一ファイルの取得・作成/更新)を実装する。
-一覧取得・削除はAndroid側(inboxの消し込み)でしか使わないためこちらには無い。
+このダッシュボードが使う分だけを実装する。
+未処理の指示の一覧(`list_json`)と、まとめ送り・取り消し(`commit_files`)も持つ。
 """
 from __future__ import annotations
 
@@ -89,3 +89,77 @@ def _headers(cfg: RepoConfig) -> dict:
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
+
+
+def list_json(cfg: RepoConfig, directory: str) -> dict[str, dict]:
+    """フォルダの中のJSONをまとめて読む。{ファイル名: 中身}。1件ずつ取ると遅いのでGraphQLで1回にする。"""
+    owner, name = cfg.repo.split("/", 1)
+    query = (
+        "query($owner:String!,$name:String!,$expr:String!){repository(owner:$owner,name:$name){object(expression:$expr)"
+        "{... on Tree{entries{name object{... on Blob{text}}}}}}}"
+    )
+    variables = {"owner": owner, "name": name, "expr": f"{cfg.branch}:{directory}"}
+    resp = requests.post(
+        f"{API_BASE}/graphql", headers=_headers(cfg), json={"query": query, "variables": variables}, timeout=(5, 15)
+    )
+    resp.raise_for_status()
+    body = resp.json()
+    if body.get("errors") or not (body.get("data") or {}).get("repository"):
+        raise RuntimeError(f"{directory} の一覧を読めません")
+    tree = body["data"]["repository"]["object"] or {}  # フォルダが空だとフォルダごと無くなる
+    result = {}
+    for entry in tree.get("entries", []):
+        try:
+            data = json.loads(entry["object"]["text"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            result[entry["name"]] = data
+    return result
+
+
+def commit_files(cfg: RepoConfig, changes: dict[str, dict | None], message: str) -> set[str]:
+    """複数のファイルの作成・削除を1つのコミットで行う(途中までで止まることが無い)。
+
+    changesは{パス: 中身}。中身がNoneなら削除する。削除しようとして既に無かったパスを返す。
+    ほかの端末の書き込みと重なったら、先頭を取り直してやり直す(早送りできるときだけ反映するので、上書きはしない)。
+    """
+    base = f"{API_BASE}/repos/{cfg.repo}/git"
+
+    def call(method: str, path: str, **kwargs) -> dict:
+        resp = requests.request(method, f"{base}/{path}", headers=_headers(cfg), timeout=(5, 20), **kwargs)
+        resp.raise_for_status()
+        return resp.json()
+
+    for attempt in range(PUT_ATTEMPTS):
+        try:
+            head = call("GET", f"ref/heads/{cfg.branch}")["object"]["sha"]
+            tree = call("GET", f"commits/{head}")["tree"]["sha"]
+            missing: set[str] = set()
+            if None in changes.values():
+                existing = {e["path"] for e in call("GET", f"trees/{tree}", params={"recursive": "1"})["tree"]}
+                missing = {p for p, data in changes.items() if data is None and p not in existing}
+            entries = []
+            for path, data in changes.items():
+                if path in missing:
+                    continue
+                entry = {"path": path, "mode": "100644", "type": "blob"}
+                if data is None:
+                    entry["sha"] = None
+                else:
+                    entry["content"] = json.dumps(data, ensure_ascii=False, indent=2)
+                entries.append(entry)
+            if entries:
+                new_tree = call("POST", "trees", json={"base_tree": tree, "tree": entries})["sha"]
+                commit = call("POST", "commits", json={"message": message, "tree": new_tree, "parents": [head]})["sha"]
+                call("PATCH", f"refs/heads/{cfg.branch}", json={"sha": commit, "force": False})
+            return missing
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == PUT_ATTEMPTS - 1:
+                raise
+        except requests.HTTPError as e:
+            # 422は、読んでから書くまでの間に別のコミットが入って早送りできないとき。
+            if attempt == PUT_ATTEMPTS - 1 or e.response.status_code not in (409, 422, 500, 502, 503, 504):
+                raise
+        time.sleep(attempt + 1)
+    raise RuntimeError("送信できませんでした")
