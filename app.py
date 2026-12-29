@@ -8,7 +8,8 @@
 AB Workout ダッシュボード(`../../ワークアウトダッシュボード/dashboard/app.py`)と違い、こちらは
 保存・移動・削除という書き込み操作が要るため、`view.html` + JS埋め込み方式ではなく、
 素のStreamlitウィジェット(selectbox・button・popover等)で組んでいる
-(実装計画フェーズ3の決定どおり)。書き込み用トークンは常にサーバー側(このスクリプト)だけが持ち、
+(実装計画フェーズ3の決定どおり)。見た目は、`key`を付けた部品に付くクラス(`st-key-…`)を
+手がかりに下のCSSで整えている。書き込み用トークンは常にサーバー側(このスクリプト)だけが持ち、
 ブラウザ・ブックマークレットには一切渡さない。
 
 ローカルで動かす場合:
@@ -22,6 +23,7 @@ import json
 import os
 import random
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from html import escape
@@ -46,250 +48,340 @@ DATA_PATH = "latest.json"
 ENRICH_PATH = "enrich.json"
 ENRICH_SAMPLE_CANDIDATES = [os.path.join(os.path.dirname(p), "enrich.json") for p in SAMPLE_CANDIDATES]
 
+DELETE_COOLDOWN_SEC = 1.0
+CONFIRM_TIMEOUT_SEC = 10.0
+
 FOLDER_ALL = "__all__"
 FOLDER_UNCLASSIFIED = "__unclassified__"
+VIEW_WALL = "壁"
+VIEW_LEDGER = "台帳"
 
-st.set_page_config(page_title="スクラップブックダッシュボード", page_icon=":material/bookmarks:", layout="wide")
+st.set_page_config(page_title="スクラップブックダッシュボード", page_icon=":material/bookmarks:", layout="wide", initial_sidebar_state="collapsed")
 
-# デザイン案(モックアップ)で承認した配色・タイポグラフィをここで再現する。
-# ライト/ダークそれぞれの色をCSS変数として定義し、サイドバーで選ばれた方を強制する。
-# 既定はライト(`.streamlit/config.toml` のベース配色ともそろえている)。
+# 画面は「しおりの壁」: 上の表紙にフォルダのしおりを下げ、下に記事を4列で敷き詰める。
+# 配色はスマホアプリ(ABScrapbook の values/colors.xml・values-night/colors.xml)にそろえている。
+# 選択中を示すのは橙の塗り(sel)だけにし、ほかの用途に使わない。
 PALETTE = {
     "light": {
-        "bg": "#e7ebe1", "surface": "#ffffff", "surface-2": "#edf1e7",
-        "ink": "#1e2321", "ink-soft": "#565f5a", "ink-faint": "#6e766f",
-        "border": "#c6d0bd", "border-strong": "#a3b096",
-        "accent": "#235c4e", "accent-ink": "#ffffff",
-        "accent-soft": "#cde5da", "accent-soft-ink": "#17453a",
+        "cover-start": "#B8562C", "cover-end": "#74282A", "on-cover": "#FFFFFF",
+        "cover-field": "rgba(58,14,10,.42)", "cream": "#FFF6E4", "on-cream": "#5C1F1C",
+        "sel": "#F0A877", "on-sel": "#4A1C0C",
+        "ground": "#F8EEE5", "surface": "#FFFFFF", "field": "#F8EEE5", "float": "#FFFBF7",
+        "ink": "#241815", "ink-2": "#6B5A52", "line": "#E3D3C7", "outline": "#A08B7F",
+        "primary": "#8A3A2E", "danger": "#A8001F", "on-danger": "#FFFFFF",
+        "shadow": "0 6px 24px rgba(58,14,10,.22)", "scheme": "light",
     },
     "dark": {
-        "bg": "#141715", "surface": "#1d211e", "surface-2": "#242926",
-        "ink": "#e9ece7", "ink-soft": "#a7b0a9", "ink-faint": "#838b84",
-        "border": "#333a35", "border-strong": "#454e47",
-        "accent": "#6fbfae", "accent-ink": "#0d1210",
-        "accent-soft": "#223531", "accent-soft-ink": "#a8e0d1",
+        "cover-start": "#83401F", "cover-end": "#481A1C", "on-cover": "#FFFFFF",
+        "cover-field": "rgba(20,6,4,.42)", "cream": "#FFDCC8", "on-cream": "#4A1C0C",
+        "sel": "#F0A877", "on-sel": "#4A1C0C",
+        "ground": "#15100E", "surface": "#1F1714", "field": "#2C221E", "float": "#2C221E",
+        "ink": "#EEE2DB", "ink-2": "#B9A79E", "line": "#43352F", "outline": "#8C7A71",
+        "primary": "#F0A877", "danger": "#FF9DAA", "on-danger": "#4D0005",
+        "shadow": "0 6px 24px rgba(0,0,0,.6)", "scheme": "dark",
     },
 }
 
+# アプリアイコンと同じ、重なった2枚のしおり(ic_launcher_foreground.xml の図形)。
+BRAND_MARK = "data:image/svg+xml," + quote(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="33 28 40 50">'
+    '<path fill="#F0A877" d="M44,29H67A5,5 0 0 1 72,34V69.5L66,65.5V40A5,5 0 0 0 61,35H39.5A5,5 0 0 1 44,29Z"/>'
+    '<path fill="#FFF6E4" d="M39,39H57A5,5 0 0 1 62,44V75.5A1.8,1.8 0 0 1 59,77L48,68.5L37,77'
+    'A1.8,1.8 0 0 1 34,75.5V44A5,5 0 0 1 39,39Z"/></svg>'
+)
 
-def _css_vars(palette: dict) -> str:
-    return " ".join(f"--{k}: {v};" for k, v in palette.items())
+THEME_CSS = r"""
+/* ==== 土台 ==== */
+html, body, .stApp, [data-testid="stMain"] { background: var(--ground) !important; color: var(--ink); color-scheme: var(--scheme); }
+.stApp, .stApp p, .stApp label, .stApp input, .stApp [data-testid="stMarkdownContainer"], [data-baseweb="select"], .stApp button, [data-baseweb="popover"], [data-baseweb="popover"] li, [data-testid="stToast"] {
+  font-family: "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif; font-variant-numeric: tabular-nums;
+}
+/* アイコンは専用フォント(文字の並びが絵柄に変わる)なので、上の書体の指定から外す。 */
+[data-testid="stIconMaterial"] { font-family: "Material Symbols Rounded" !important; }
+[data-testid="stMainBlockContainer"] { padding: 0 !important; max-width: none !important; }
+[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] { gap: 0 !important; }
+/* st.markdownの下端には-16pxの余白が付き、自前のdivだけを出すと次の要素が食い込む。 */
+.stApp [data-testid="stMarkdownContainer"] { margin-bottom: 0 !important; }
+/* 標準ヘッダーは表紙に重なるので消す。処理中の印だけは右下に残す。 */
+[data-testid="stHeader"] { height: 0 !important; min-height: 0 !important; background: none !important; }
+[data-testid="stMainMenu"], [data-testid="stAppDeployButton"], [data-testid="stToolbarActions"],
+[data-testid="stExpandSidebarButton"] { display: none !important; }
+[data-testid="stStatusWidget"] {
+  position: fixed; right: 16px; bottom: 16px; z-index: 200; padding: 4px 10px; border-radius: 8px;
+  background: var(--float); color: var(--ink); box-shadow: var(--shadow);
+}
+[data-testid="stElementContainer"]:has(> [data-testid="stMarkdown"] style) { display: none; }
+[data-testid="stElementContainer"]:has(> iframe[height="0"]) { height: 0; overflow: hidden; }
+
+/* ==== 表紙。グラデーションは画面基準で敷き、2段に分けた表紙の継ぎ目が出ないようにする ==== */
+.st-key-cover_top, .st-key-cover_tabs {
+  background: linear-gradient(100deg, var(--cover-start), var(--cover-end) 75%) fixed; color: var(--on-cover);
+}
+.st-key-cover_top { padding: 12px 24px; gap: 10px !important; flex-wrap: nowrap !important; align-items: center !important; }
+/* stickyの動ける範囲は親要素の高さまで。親は部品と同じ高さの入れ物なので、入れ物の方を固定する。 */
+[data-testid="stLayoutWrapper"]:has(> .st-key-cover_top) { position: sticky; top: 0; z-index: 40; }
+.sb-brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; white-space: nowrap; margin-right: 12px; }
+.sb-brand::before { content: ""; width: 22px; height: 26px; background: url("__BRAND_MARK__") center/contain no-repeat; }
+.st-key-cover_top > :first-child { flex: none !important; width: auto !important; }
+.st-key-query { flex: 0 1 270px !important; min-width: 0 !important; }
+[class*="st-key-save_url_input_"] { flex: 1 1 200px !important; min-width: 0 !important; margin-left: 12px; }
+.st-key-save_button, .st-key-theme_mode { flex: none !important; width: auto !important; }
+
+/* ==== 入力欄・選択欄 ==== */
+[data-testid="stTextInputRootElement"], [data-baseweb="select"] > div {
+  min-height: 36px !important; border: 0 !important; border-radius: 8px !important; font-size: 13px;
+  background: var(--surface) !important; color: var(--ink) !important;
+}
+[data-testid="stTextInputRootElement"], [data-testid="stSelectbox"] [data-baseweb="select"] > div { height: 36px !important; }
+[data-testid="stSelectbox"] [data-baseweb="select"] > div > div { align-items: center; }
+[data-testid="stTextInputRootElement"] > div, [data-testid="stTextInputRootElement"] [data-baseweb="base-input"] { background: none !important; }
+[data-testid="stTextInputRootElement"] input { font-size: 13px; padding: 0 10px; color: inherit !important; -webkit-text-fill-color: currentColor; caret-color: currentColor; }
+[data-testid="stTextInputRootElement"]:focus-within, [data-baseweb="select"] > div:focus-within { outline: 2px solid var(--sel); outline-offset: 1px; }
+.st-key-cover_top [data-testid="stTextInputRootElement"] { background: var(--cover-field) !important; color: var(--on-cover) !important; }
+.st-key-cover_top input { color: var(--on-cover) !important; }
+[data-testid="stTextInputRootElement"] [data-baseweb="base-input"] { color: inherit !important; }
+.st-key-cover_top input::placeholder { color: var(--on-cover) !important; opacity: .9 !important; }
+.st-key-cover_top [data-testid="stTextInputIcon"] * { color: var(--on-cover) !important; }
+[data-testid="InputInstructions"] { display: none; }
+[data-baseweb="select"] * { color: var(--ink) !important; }
+[data-baseweb="select"] svg { fill: currentColor; }
+[data-baseweb="select"] [data-baseweb="tag"] { background: var(--sel) !important; height: 24px; margin: 2px; }
+[data-baseweb="select"] [data-baseweb="tag"] * { color: var(--on-sel) !important; }
+/* 選択肢の一覧と「⋯」の中身はbody直下に描かれる。 */
+[data-baseweb="popover"] > div, [data-baseweb="popover"] ul, [data-baseweb="popover"] [data-testid="stSelectboxVirtualDropdown"],
+[data-baseweb="popover"] [data-testid="stMultiSelectDropdown"], [data-testid="stPopoverBody"] {
+  background: var(--float) !important; color: var(--ink) !important;
+}
+[data-baseweb="popover"] li { font-size: 13px; background: none !important; color: var(--ink) !important; }
+[data-baseweb="popover"] li * { color: inherit !important; }
+[data-baseweb="popover"] li:hover { background: var(--field) !important; }
+[data-baseweb="popover"] li[aria-selected="true"] { background: var(--sel) !important; color: var(--on-sel) !important; font-weight: 700; }
+
+/* ==== ボタン ==== */
+.stApp button[data-testid^="stBaseButton-"], [data-testid="stPopoverBody"] button {
+  min-height: 36px; height: 36px; padding: 0 12px; border: 0; border-radius: 8px; box-shadow: none; white-space: nowrap;
+  background: var(--surface); color: var(--ink);
+}
+.stApp button[data-testid^="stBaseButton-"] p, [data-testid="stPopoverBody"] button p { font-size: 13px; color: inherit; }
+.stApp button:focus-visible, [data-testid="stPopoverBody"] button:focus-visible { outline: 2px solid var(--sel) !important; outline-offset: 2px; }
+.stApp button:disabled { background: none !important; color: var(--outline) !important; }
+.st-key-cover_top .st-key-save_button button { background: var(--cream) !important; color: var(--on-cream) !important; }
+.st-key-save_button button p { font-weight: 600; }
+
+/* ==== 横並びの切り替え(明暗・並び順・見せ方)とフォルダのしおり。どちらも中身はst.radio ==== */
+[data-baseweb="radio"] { margin: 0 !important; cursor: pointer; }
+[data-baseweb="radio"] > div:first-child { display: none; }
+[data-baseweb="radio"] > div:last-child { padding: 0 !important; color: inherit !important; }
+[data-baseweb="radio"] p { color: inherit !important; font-size: 12.5px; white-space: nowrap; }
+[data-baseweb="radio"]:has(input:checked) { background: var(--sel) !important; color: var(--on-sel) !important; }
+[data-baseweb="radio"]:has(input:checked) p { font-weight: 700; }
+[data-baseweb="radio"]:has(input:focus-visible) { outline: 2px solid var(--cream); outline-offset: -3px; }
+:is(.st-key-theme_mode, .st-key-sort_order, .st-key-view_mode) [role="radiogroup"] {
+  height: 36px; padding: 3px; gap: 0; border-radius: 8px; background: var(--surface); flex-wrap: nowrap;
+}
+.st-key-theme_mode [role="radiogroup"] { background: var(--cover-field); }
+:is(.st-key-theme_mode, .st-key-sort_order, .st-key-view_mode) [data-baseweb="radio"] { flex: 1; height: 30px; padding: 0 10px; border-radius: 6px; justify-content: center; align-items: center; }
+
+.st-key-cover_tabs { padding: 0 24px; flex: none !important; height: 70px !important; overflow: visible !important; position: relative; z-index: 11; }
+.st-key-cover_tabs :is([data-testid="stElementContainer"], .stRadio) { width: 100% !important; }
+.st-key-cover_tabs [role="radiogroup"] {
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 7px; height: 84px; align-items: start; width: 100%;
+}
+.st-key-cover_tabs [data-baseweb="radio"] {
+  height: 64px; padding: 0 2px; border-radius: 7px 7px 0 0; background: var(--cover-field);
+  display: flex; align-items: center; justify-content: center; text-align: center;
+}
+.st-key-cover_tabs [data-baseweb="radio"] p { font-size: 12px; line-height: 1.25; white-space: normal; word-break: keep-all; overflow-wrap: anywhere; }
+.st-key-cover_tabs [data-baseweb="radio"] strong { display: block; font-size: 17px; line-height: 1.3; }
+/* 選択中の1枚だけ、表紙の下へ長く垂れて先が割れる。 */
+.st-key-cover_tabs [data-baseweb="radio"]:has(input:checked) {
+  height: 84px; padding-bottom: 14px; clip-path: polygon(0 0, 100% 0, 100% 100%, 50% calc(100% - 13px), 0 100%);
+}
+
+/* ==== 記事をしおりへドラッグして移動する(DRAG_JSがクラスを付け外しする) ==== */
+.st-key-drag_move { position: absolute !important; width: 1px !important; height: 1px; overflow: hidden; clip-path: inset(50%); }
+/* 一覧を下まで送っていても落とせるよう、ドラッグ中だけしおりの段を上に固定する。 */
+.sb-dragging [data-testid="stLayoutWrapper"]:has(> .st-key-cover_tabs) { position: sticky; top: 60px; z-index: 30; }
+.sb-dragging .st-key-cover_tabs { box-shadow: var(--shadow); }
+.sb-dragging .st-key-cover_tabs [data-baseweb="radio"] * { pointer-events: none; }
+.sb-dragging .st-key-cover_tabs [data-baseweb="radio"]:not(.sb-droppable) { opacity: .45; }
+.st-key-cover_tabs [data-baseweb="radio"].sb-over { background: var(--cream) !important; color: var(--on-cream) !important; height: 76px; }
+.sb-dragged { opacity: .4; }
+[class*="st-key-card"][draggable="true"], [class*="st-key-row_"][draggable="true"] { cursor: grab; }
+
+/* ==== 絞り込みの帯 ==== */
+[data-testid="stElementContainer"]:has(.sb-list-top) { height: 0; }
+[data-testid="stLayoutWrapper"]:has(> .st-key-bar) { position: sticky; top: 60px; z-index: 10; }
+.st-key-bar { background: var(--ground); padding: 22px 24px 8px; gap: 8px !important; align-items: center !important; flex-wrap: nowrap !important; }
+.st-key-bar > * { flex: none !important; width: auto !important; }
+.st-key-bar > :first-child { margin-right: auto; }
+.st-key-bar > .st-key-selected_tags { width: 190px !important; }
+.st-key-bar > .st-key-selected_year { width: 164px !important; }
+.st-key-bar > [class*="st-key-selected_month_"] { width: 140px !important; }
+/* タグを何個選んでも、固定の帯の高さを変えない(あふれた札は欄の中で送る)。 */
+.st-key-selected_tags [data-baseweb="select"] > div { max-height: 36px; overflow-y: auto; scrollbar-width: none; }
+.sb-count { font-size: 13px; white-space: nowrap; }
+:is(.st-key-pager_top, .st-key-pager_bottom) { gap: 4px !important; align-items: center !important; flex-wrap: nowrap !important; width: auto !important; }
+:is(.st-key-pager_top, .st-key-pager_bottom) > * { flex: none !important; width: auto !important; }
+.sb-page { font-size: 13px; font-weight: 600; padding: 0 6px; white-space: nowrap; }
+.st-key-pager_bottom { justify-content: flex-end; padding: 0 24px 24px; }
+.sb-none { padding: 56px 16px; text-align: center; color: var(--ink-2); }
+.st-key-notices { padding: 24px 24px 0; }
+.st-key-notices:empty, [data-testid="stLayoutWrapper"]:has(> .st-key-notices:empty) { display: none; }
+[data-testid="stAlertContainer"] { background: var(--surface) !important; color: var(--ink) !important; border: 1px solid var(--outline); }
+[data-testid="stAlertContainer"] * { color: inherit !important; }
+/* 通知は右下へ。標準の右上だと、続けてドラッグするときに右端のしおりを隠す。 */
+[data-testid="stToastContainer"] { inset: auto 16px 56px auto !important; }
+[data-testid="stToast"] { background: var(--float) !important; color: var(--ink) !important; box-shadow: var(--shadow); }
+[data-testid="stToast"] * { color: inherit !important; }
+
+/* ==== 記事の壁。1段86pxの格子に、題名だけ=1段・説明あり=2段・画像あり=3段で詰める ==== */
+.st-key-wall { display: grid !important; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: 86px; grid-auto-flow: dense; gap: 10px !important; padding: 4px 24px 20px; }
+.st-key-wall > :has(> [class*="st-key-card2_"]) { grid-row: span 2; }
+.st-key-wall > :has(> [class*="st-key-card3_"]) { grid-row: span 3; }
+/* 格子の高さいっぱいまで、間に挟まる入れ物ごとカードを伸ばす。 */
+.st-key-wall > [data-testid="stLayoutWrapper"], .st-key-wall [class*="st-key-card"],
+.st-key-wall [class*="st-key-card"] > [data-testid="stElementContainer"]:first-child,
+.st-key-wall [class*="st-key-card"] :is([data-testid="stMarkdown"], [data-testid="stMarkdownContainer"]) {
+  display: grid !important; grid-template: minmax(0, 1fr) / minmax(0, 1fr); width: 100% !important; height: 100% !important;
+}
+.st-key-wall [class*="st-key-card"] { position: relative; gap: 0 !important; background: var(--surface); border-radius: 10px; }
+.sb-card { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
+.stApp :is(.sb-card, .sb-row) a { color: inherit; text-decoration: none; }
+.stApp :is(.sb-card, .sb-row) a:hover { text-decoration: underline; }
+.stApp :is(.sb-card, .sb-row) a:focus-visible { outline: 2px solid var(--sel); outline-offset: 1px; }
+/* 画像の後ろにサイトのアイコンを敷き、画像を読み込めないときはそれが見えるようにする。 */
+.sb-pic { position: relative; height: 154px; flex: none; display: block; overflow: hidden; border-radius: 10px 10px 0 0; background: var(--field) var(--icon) center/32px 32px no-repeat; }
+.sb-pic img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 0; }
+/* 読めなかった画像にだけ::afterが描かれるので、壊れた画像の印をサイトのアイコンで覆う。 */
+.sb-pic img::after, .sb-slot img::after { content: ""; position: absolute; inset: 0; background: var(--field) var(--icon) center/32px 32px no-repeat; }
+.sb-slot img::after { background: var(--surface) var(--icon) center/20px 20px no-repeat; }
+.sb-in { flex: 1; min-height: 0; overflow: hidden; min-width: 0; display: flex; flex-direction: column; padding: 9px 12px 5px; }
+.sb-title, .sb-text { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; flex: none; }
+.sb-title { font-weight: 600; font-size: 14px; line-height: 1.42; -webkit-line-clamp: 2; }
+.sb-text { font-size: 12.5px; line-height: 1.55; color: var(--ink-2); margin-top: 3px; flex: 0 1 auto; min-height: 0; }
+.sb-l1 { -webkit-line-clamp: 1; } .sb-l2 { -webkit-line-clamp: 2; } .sb-l3 { -webkit-line-clamp: 3; } .sb-l5 { -webkit-line-clamp: 5; }
+.sb-meta { display: flex; align-items: center; gap: 6px; height: 26px; margin-top: auto; padding-right: 32px; font-size: 12px; color: var(--ink-2); white-space: nowrap; flex: none; }
+.sb-meta > * { flex: none; }
+.sb-meta img { width: 16px; height: 16px; border-radius: 3px; object-fit: contain; }
+.sb-meta .sb-site { flex: 0 1 auto; min-width: 24px; overflow: hidden; text-overflow: ellipsis; }
+.stApp :is(.sb-card, .sb-row) a.sb-dead { color: var(--primary); font-weight: 600; }
+.st-key-wall [class*="st-key-card"] > :has([data-testid="stPopover"]) { position: absolute; right: 6px; bottom: 5px; width: auto !important; }
+/* 「⋯」だけを見せる。名前(移動・削除)は読み上げ用に残し、開閉の矢印は消す。 */
+.stApp [data-testid="stPopoverButton"] {
+  position: relative; width: 32px; min-width: 32px; height: 26px; min-height: 26px; padding: 0; border: 0;
+  border-radius: 8px; box-shadow: none; background: none; color: var(--ink-2); justify-content: center;
+}
+[data-testid="stPopover"] > div:first-child { display: flex; }
+.stApp [data-testid="stPopoverButton"]:hover { background: var(--field); }
+.stApp [data-testid="stPopoverButton"] > span { margin: 0; }
+.stApp [data-testid="stPopoverButton"] > [data-testid="stMarkdownContainer"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.stApp [data-testid="stPopoverButton"] > div:last-child { display: none; }
+[data-testid="stPopoverBody"] { width: 240px !important; min-width: 0 !important; padding: 12px !important; border: 1px solid var(--line) !important; border-radius: 12px !important; box-shadow: var(--shadow) !important; }
+[data-testid="stPopoverBody"] [data-testid="stVerticalBlock"] { gap: 8px !important; }
+[data-testid="stPopoverBody"] [data-testid="stWidgetLabel"] p { font-size: 12.5px; color: var(--ink); }
+[data-testid="stPopoverBody"] [data-baseweb="select"] > div, [data-testid="stPopoverBody"] button { background: var(--surface) !important; border: 1px solid var(--outline) !important; }
+[data-testid="stPopoverBody"] [class*="st-key-del_confirm_"] button { background: var(--danger) !important; color: var(--on-danger) !important; border-color: transparent !important; }
+[class*="st-key-del_confirm_"] button p { font-weight: 700; }
+
+/* ==== 台帳。1件1行で、フォルダを行の右端で直接変える ==== */
+.st-key-ledger { gap: 0 !important; margin: 4px 24px 20px; width: auto !important; background: var(--surface); border-radius: 10px; }
+[class*="st-key-row_"] {
+  display: grid !important; grid-template-columns: minmax(0, 1fr) 160px 32px; gap: 0 12px !important; align-items: center !important;
+  min-height: 41px; padding: 4px 12px; border-bottom: 1px solid var(--line);
+}
+.st-key-ledger > :last-child [class*="st-key-row_"] { border-bottom: 0; }
+[class*="st-key-row_"] > * { width: 100% !important; min-width: 0 !important; }
+[class*="st-key-row_"] [data-baseweb="select"] > div { min-height: 32px !important; height: 32px !important; font-size: 12.5px; background: var(--field) !important; }
+.stApp [class*="st-key-row_"] [data-testid="stPopoverButton"] { height: 32px; }
+.sb-row { display: grid; grid-template-columns: 78px 60px minmax(0, 1fr) 168px; gap: 0 12px; align-items: center; }
+.sb-date { font-size: 12.5px; color: var(--ink-2); text-align: right; white-space: nowrap; }
+.sb-date b { color: var(--ink); }
+.sb-slot { position: relative; display: block; height: 32px; border-radius: 5px; overflow: hidden; background: var(--icon) center/20px 20px no-repeat; }
+.sb-tall .sb-slot { height: 42px; }
+.sb-slot img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: 0; }
+.sb-line { display: flex; gap: 10px; align-items: baseline; min-width: 0; }
+.sb-row :is(.sb-name, .sb-desc, .sb-from) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.sb-name { font-weight: 600; font-size: 14px; }
+.sb-desc, .sb-from { font-size: 12.5px; color: var(--ink-2); }
+.sb-row .sb-dead { font-size: 12px; flex: none; }
+.sb-under { display: none; }
+
+/* ==== 幅が狭いとき ==== */
+@media (max-width: 1200px) {
+  .st-key-wall { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .st-key-bar { flex-wrap: wrap !important; }
+  .st-key-cover_tabs [role="radiogroup"] { gap: 4px; }
+  .st-key-cover_tabs [data-baseweb="radio"] p { font-size: 11px; }
+}
+@media (min-width: 701px) and (max-width: 1200px) {
+  .st-key-bar > [data-testid="stLayoutWrapper"]:has(> .st-key-pager_top) { margin-left: auto; }
+}
+@media (max-width: 900px) { .st-key-wall { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 700px) {
+  [data-testid="stLayoutWrapper"]:has(> .st-key-cover_top), [data-testid="stLayoutWrapper"]:has(> .st-key-bar) { position: static; }
+  .sb-dragging [data-testid="stLayoutWrapper"]:has(> .st-key-cover_tabs) { top: 0; }
+  .st-key-cover_top { flex-wrap: wrap !important; padding: 10px 12px; gap: 8px !important; }
+  .sb-brand { margin: 0; }
+  .st-key-theme_mode { order: 1; margin-left: auto; }
+  .st-key-query { order: 2; flex: 1 0 100% !important; }
+  [class*="st-key-save_url_input_"] { order: 3; margin: 0; flex: 1 1 0 !important; }
+  .st-key-save_button { order: 4; }
+  .st-key-cover_tabs { padding: 0 0 0 12px; }
+  .st-key-cover_tabs [role="radiogroup"] { grid-auto-columns: 82px; gap: 7px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+  .st-key-bar { padding: 22px 12px 8px; }
+  .st-key-bar > :first-child { order: -2; }
+  .st-key-bar > [data-testid="stLayoutWrapper"]:has(> .st-key-pager_top) { order: -1; }
+  .st-key-bar > .st-key-selected_tags, .st-key-bar > .st-key-selected_year, .st-key-bar > [class*="st-key-selected_month_"] { flex: 1 1 40% !important; width: auto !important; min-width: 0; }
+  .st-key-bar > .st-key-sort_order { flex: 1 1 50% !important; }
+  .st-key-notices { padding: 24px 12px 0; }
+  .st-key-pager_bottom { padding: 0 12px 24px; }
+  .st-key-wall { grid-template-columns: minmax(0, 1fr); grid-auto-rows: auto; gap: 8px !important; padding: 4px 12px 20px; }
+  .st-key-wall > [data-testid="stLayoutWrapper"] { grid-row: auto !important; }
+  .st-key-wall > [data-testid="stLayoutWrapper"], .st-key-wall [class*="st-key-card"],
+  .st-key-wall [class*="st-key-card"] > [data-testid="stElementContainer"]:first-child,
+  .st-key-wall [class*="st-key-card"] :is([data-testid="stMarkdown"], [data-testid="stMarkdownContainer"]) { grid-template-rows: auto; }
+  .sb-card { min-height: 84px; }
+  .sb-s3 { flex-direction: row; min-height: 104px; }
+  .sb-s3 .sb-pic { width: 112px; height: auto; border-radius: 10px 0 0 10px; }
+  .sb-s3 .sb-text { display: none; }
+  .sb-text { -webkit-line-clamp: 2; }
+  .sb-meta { height: 32px; padding-right: 40px; }
+  .stApp [data-testid="stPopoverButton"], .stApp [class*="st-key-row_"] [data-testid="stPopoverButton"] { width: 40px; height: 36px; }
+  .st-key-ledger { margin: 4px 12px 20px; }
+  /* 題名の下の行に、日付・フォルダの選択欄・「⋯」を並べる。 */
+  [class*="st-key-row_"] { display: block !important; position: relative; padding: 6px 10px; }
+  [class*="st-key-row_"] > :nth-child(2) { position: absolute; right: 48px; bottom: 5px; width: 116px !important; }
+  [class*="st-key-row_"] > :nth-child(3) { position: absolute; right: 4px; bottom: 3px; width: 40px !important; }
+  .sb-row { grid-template-columns: 60px minmax(0, 1fr); gap: 0 10px; }
+  .sb-row > .sb-date, .sb-row > .sb-from, .sb-desc, .sb-line .sb-dead { display: none; }
+  .sb-name { white-space: normal !important; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; line-height: 1.4; }
+  .sb-under .sb-from { display: none; }
+  .sb-under { display: flex; align-items: center; height: 34px; gap: 6px; font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+}
+"""
 
 
 def build_theme_css(theme_mode: str) -> str:
-    palette = PALETTE["dark"] if theme_mode == "ダーク" else PALETTE["light"]
-    root_block = f":root {{ {_css_vars(palette)} }}"
-    return f"""
-    <style>
-      {root_block}
+    palette = PALETTE["dark" if theme_mode == "ダーク" else "light"]
+    variables = " ".join(f"--{k}: {v};" for k, v in palette.items())
+    return f"<style>:root {{ {variables} }}{THEME_CSS.replace('__BRAND_MARK__', BRAND_MARK)}</style>"
 
-      html, body, .stApp {{ background: var(--bg); color: var(--ink); }}
-      /* ページ上部のStreamlit標準ヘッダー(メニュー・Deployボタンのバー)は既定で
-         白背景のままになり、ダークモードだと1本だけ白く浮いて見えるため合わせる。 */
-      [data-testid="stHeader"] {{ background: var(--bg) !important; }}
-      .stApp, .stApp p, .stApp span, .stApp label {{
-        font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", -apple-system, "Segoe UI", Roboto, sans-serif;
-      }}
-      /* StreamlitはOSのダーク設定を見て自前で文字色を決めてしまうため、"ライト/ダーク"の
-         切り替え(session_state.theme_mode)を効かせるには、この配下の文字色を強制で塗り直す必要がある。
-         (.streamlit/config.toml で基準色は合わせているが、切り替え時はこちらが優先される) */
-      .stApp, .stApp * {{ color: var(--ink) !important; }}
-      .stApp input::placeholder, .stApp textarea::placeholder {{
-        color: var(--ink-faint) !important;
-        opacity: 1 !important;
-      }}
-      /* Streamlitのアイコン(⋯の隣の矢印等)は専用フォント(リガチャで絵柄に変わる)で
-         描画されるため、上の日本語フォント強制指定から除外しないと文字("expand_more"等)の
-         ままになってしまう。 */
-      [data-testid="stIconMaterial"] {{
-        font-family: "Material Symbols Rounded" !important;
-      }}
-      h1 {{
-        font-family: "Hiragino Mincho ProN", "Yu Mincho", "Iowan Old Style", Georgia, serif !important;
-        letter-spacing: 0.01em;
-        color: var(--ink) !important;
-      }}
-      section[data-testid="stSidebar"] {{
-        background: var(--surface-2);
-        border-right: 1px solid var(--border);
-      }}
-      .block-container {{ padding-top: 2.2rem; padding-bottom: 4rem; max-width: 1320px; }}
 
-      /* st.container(border=True) の枠。Streamlitはこの用途専用のdata-testidを廃止しており、
-         枠付き/枠無しどちらも同じ data-testid="stVerticalBlock" になるため、実際に枠が
-         付いているものだけが持つ内部クラス名(st-emotion-cache-1nk6pcg。Streamlitの
-         バージョンが上がると変わる可能性がある)で区別している。もし将来また枠が消えたら、
-         ブラウザの開発者ツールでカードのdivを検証し、実際に border が付いているクラス名に
-         ここを更新すること。requirements.txt でバージョンを固定しているのはこのため。 */
-      div[data-testid="stVerticalBlock"].st-emotion-cache-1nk6pcg {{
-        position: relative;
-        overflow: hidden;
-        background: var(--surface) !important;
-        border: 1px solid var(--border) !important;
-        border-radius: 10px;
-        margin-bottom: 0.35rem;
-        padding: 0.7rem 1.1rem 0.7rem 1.5rem !important;
-        gap: 6px !important;
-      }}
-      /* 「URLを保存」ボックスだけスクロールしても画面上部(ヘッダーの下)に固定表示する。
-         .url-save-marker(このボックスの中にだけ埋め込んだ目印要素)を:has()で
-         見つけ、枠付きコンテナ(上のst-emotion-cache-1nk6pcg)を絞り込んでいる。
-         Streamlitのヘッダー(data-testid="stHeader")はposition: fixed相当で
-         スクロール領域(section[data-testid="stMain"])の手前にz-indexで重ねて
-         描画されている(スクロール領域自体はヘッダーの高さぶん下にずれているわけ
-         ではない)ため、top: 0のままだと固定時にヘッダーの裏に半分ほど隠れてしまう。
-         ヘッダーの高さ(60px、Streamlitのバージョンが上がると変わる可能性あり)ぶん
-         topをずらして、ヘッダーの直下に来るようにする。 */
-      div[data-testid="stVerticalBlock"].st-emotion-cache-1nk6pcg:has(.url-save-marker) {{
-        position: sticky;
-        top: 60px;
-        z-index: 100;
-        box-shadow: 0 4px 8px -4px rgba(0, 0, 0, 0.25);
-      }}
-      /* position: stickyの可動範囲は自分の親要素の高さに制限される。この直上の
-         data-testid="stLayoutWrapper" はこのボックス専用でボックスと同じ高さしか
-         無いため、そのままだと「固定できる余地」が無く実質固定されない。
-         display: contents でこのラッパーをボックスツリーから外し、
-         もう1つ上の(記事一覧まで含む)背の高い親を基準にして初めて機能する。 */
-      div[data-testid="stLayoutWrapper"]:has(.url-save-marker) {{
-        display: contents;
-      }}
-      /* .sb-tab(フォルダ色タブ)は絶対配置でカード全体(枠付きの stVerticalBlock)の
-         左端いっぱいに伸ばしたいが、st.markdown()が生成する中間の
-         data-testid="stElementContainer" が position: relative かつ高さ0で挟まっており、
-         これが絶対配置の基準(containing block)にされてしまうとタブの高さが0に潰れる。
-         そのため、.sb-tab を含む stElementContainer だけ position を打ち消し、
-         基準が1つ上のカード(border付きstVerticalBlock、position: relative)まで
-         突き抜けるようにしている。あわせて、この要素自体は高さ0でも
-         カード側のgap(上で6pxに指定)が次の要素との間に確保されてしまうため、
-         margin-bottomで打ち消している(タブは見た目上の行を持たないため0でよい)。 */
-      div[data-testid="stElementContainer"]:has(.sb-tab) {{
-        position: static !important;
-        margin-bottom: -6px !important;
-      }}
-      /* タイトルとメタ情報(サイト名・日付)は同じ列(st.columns)の中で縦に並べているが、
-         その列自体もStreamlitの既定の行間ギャップ(16px)を持つため、カード本体(枠付き)と
-         同様に詰めている。stColumnの内側だけに絞ることで、カード本体側のgap(上で6pxに
-         指定、行と要約の間隔用)とは別に調整できるようにしている。 */
-      div[data-testid="stColumn"] div[data-testid="stVerticalBlock"]:has(.sb-title) {{
-        gap: 2px !important;
-      }}
-      /* .sb-list-top(ページ送り後のスクロール先の目印)は高さ0の空要素だが、
-         そのままだとStreamlitの行間ギャップ(16px)ぶんの隙間が空いてしまうため打ち消す。 */
-      div[data-testid="stElementContainer"]:has(.sb-list-top) {{
-        margin-bottom: -16px !important;
-      }}
-      .sb-tab {{
-        position: absolute;
-        left: 0; top: 0; bottom: 0;
-        width: 10px;
-      }}
-      /* 実際のドラッグ&ドロップは未実装だが、モックアップに合わせて
-         「掴み手(ハンドル)」に見える「⋮」を色タブの中央に重ねている。
-         クリックしても何も起きないので pointer-events は無効化しておく。 */
-      .sb-tab::after {{
-        content: "⋮";
-        position: absolute;
-        top: 50%; left: 50%;
-        transform: translate(-50%, -50%);
-        color: rgba(255, 255, 255, 0.85);
-        font-size: 13px;
-        line-height: 1;
-        pointer-events: none;
-      }}
-      hr {{ border-color: var(--border) !important; }}
-      small, [data-testid="stCaptionContainer"] {{ color: var(--ink-faint) !important; }}
+def keep_choice(key: str, default, options=None):
+    """選択部品の値を、部品を描く前に決め直して返す。
 
-      button[kind="primary"], [data-testid="stBaseButton-primary"] {{
-        background: var(--accent) !important;
-        color: var(--accent-ink) !important;
-        border: none !important;
-      }}
-      button[kind="secondary"], [data-testid="stBaseButton-secondary"] {{
-        background: var(--surface) !important;
-        color: var(--ink) !important;
-        border: 1px solid var(--border-strong) !important;
-      }}
-      /* ボタンの文字は内部の<p>要素が実際に描画しており、その<p>自身にも
-         `.stApp *`(本文用の文字色を全要素に強制する既定ルール)が直接効いてしまう。
-         ボタン自体に color を指定するだけでは負けてしまうため、
-         「ボタンの中の全要素」にも同じ色を明示して上書きしている(背景/枠線は
-         ボタン自体にだけあればよいのでここでは文字色のみ)。 */
-      button[kind="primary"] *, [data-testid="stBaseButton-primary"] * {{
-        color: var(--accent-ink) !important;
-      }}
-      button[kind="secondary"] *, [data-testid="stBaseButton-secondary"] * {{
-        color: var(--ink) !important;
-      }}
-
-      div[data-testid="stTextInput"] input {{
-        background: var(--surface);
-        color: var(--ink);
-        border-color: var(--border-strong) !important;
-      }}
-
-      /* st.multiselect/st.selectbox(タグ絞り込み・フォルダ移動先)はBaseWebの
-         コンポーネントで、上のstTextInput向けの指定が効かず背景が白いまま残るため、
-         プレースホルダーや文字がダークモードで見えなくなっていた。ドロップダウンの
-         選択肢一覧は別要素としてbody直下に描画されるため、背景はそちらも合わせて
-         上書きする必要がある。 */
-      div[data-baseweb="select"] > div {{
-        background: var(--surface) !important;
-        border-color: var(--border-strong) !important;
-      }}
-      div[data-baseweb="popover"], ul[data-baseweb="menu"] {{
-        background: var(--surface) !important;
-      }}
-      ul[data-baseweb="menu"] li:hover {{
-        background: var(--surface-2) !important;
-      }}
-
-      .sb-title {{
-        display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
-        font-weight: 600; font-size: 1.02rem; text-decoration: none; color: var(--ink);
-        overflow: hidden; text-overflow: ellipsis; line-height: 1.3;
-      }}
-      .sb-title:hover {{ text-decoration: underline; }}
-      .sb-meta {{ color: var(--ink-faint) !important; font-size: 0.82rem; margin-top: 1px; }}
-      .sb-excerpt {{
-        color: var(--ink-soft) !important; font-size: 0.88rem;
-        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-      }}
-      /* サムネイル。背景にファビコンを敷き、その上にog:imageを重ねる。画像が無い・
-         読み込めない記事でも、サイトのアイコンが見えるようにしている
-         (alt=""の画像は読み込みに失敗すると何も描画されないため、下のアイコンが透ける)。 */
-      .sb-thumb {{
-        width: 100%; aspect-ratio: 4 / 3; border-radius: 6px; overflow: hidden;
-        background-color: var(--surface-2); background-position: center;
-        background-size: 28px; background-repeat: no-repeat;
-      }}
-      .sb-thumb img {{ width: 100%; height: 100%; object-fit: cover; display: block; }}
-      /* Streamlitはマークダウン要素の下端に-16pxの余白を付けるため、サイト名の行の直下に
-         要約を置くと上に食い込んで重なる。この行だけ打ち消す。 */
-      div[data-testid="stMarkdownContainer"]:has(.sb-meta) {{ margin-bottom: 0 !important; }}
-      .sb-favicon {{ width: 14px; height: 14px; vertical-align: -2px; margin-right: 5px; border-radius: 3px; }}
-      .sb-dead {{
-        display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 4px;
-        font-size: 0.75rem; background: var(--surface-2); border: 1px solid var(--border-strong);
-      }}
-    </style>
+    選択肢の表示に件数が入っているため、移動や削除で件数が変わるとStreamlitは別の部品とみなし、
+    選択が初期値に戻ることがある。毎回セッションへ入れ直して、選んだ値を保つ。
     """
+    value = st.session_state.get(key, default)
+    if options is not None and value not in options:
+        value = default
+    st.session_state[key] = value
+    return value
 
 
-# 配色トグル(サイドバー)。URL保存フォームのst.rerun()より前にこのウィジェットを
-# 登録しておく必要がある。登録前にrerunでスクリプトが中断されると、次の実行では
-# このtheme_modeがまだ未登録の状態でCSS生成(直後の行)が走ってしまい、
-# 「ラジオボタンの見た目はライトのままなのに配色だけダークに戻る」不具合になるため。
-with st.sidebar:
-    st.radio(
-        "配色",
-        options=["ライト", "ダーク"],
-        key="theme_mode",
-        horizontal=True,
-    )
-    st.divider()
-
-st.markdown(build_theme_css(st.session_state.get("theme_mode", "ライト")), unsafe_allow_html=True)
+st.markdown(build_theme_css(keep_choice("theme_mode", "ライト")), unsafe_allow_html=True)
 
 
 # ---- GitHub 連携の設定 ----
@@ -330,7 +422,7 @@ def fetch_enrich(cfg: RepoConfig) -> dict:
 
 
 def load_enrich(source: str) -> dict:
-    """URL → {"image": 画像URL, "dead": リンク切れか} の辞書。取れなければ空(表示が減るだけ)。"""
+    """URL → {"image": 画像URL, "desc": 説明文, "dead": リンク切れか} の辞書。取れなければ空(表示が減るだけ)。"""
     cfg = data_cfg()
     if source == "GitHub" and cfg is not None:
         try:
@@ -367,6 +459,14 @@ def load_data() -> tuple[dict, str]:
     st.stop()
 
 
+def notify(kind: str, text: str) -> None:
+    """知らせを、次に画面を描くとき表紙の下に出す(操作のコールバックの中からでも同じ場所に出すため)。"""
+    st.session_state.setdefault("notices", []).append((kind, text))
+    if kind == "error":
+        # 一覧を下まで送っていると表紙の下は見えないので、固定位置の通知でも知らせる。
+        st.toast(text, icon=":material/error:")
+
+
 def queue_command(command: dict) -> bool:
     """`abscrapbook-inbox` に命令ファイルを1つ書き込む。設定が無ければ False(通信しない)。
 
@@ -375,7 +475,8 @@ def queue_command(command: dict) -> bool:
     """
     cfg = inbox_cfg()
     if cfg is None:
-        st.error(
+        notify(
+            "error",
             "PCからの保存・移動・削除には、ダッシュボードのSecretsに`[github_inbox]`の設定が必要です。"
             "詳しくは「デプロイ手順.md」を参照してください。"
         )
@@ -385,26 +486,13 @@ def queue_command(command: dict) -> bool:
         put_json(cfg, filename, command, f"ダッシュボードからの指示: {command['type']}")
         return True
     except Exception as e:
-        st.error(f"指示の送信に失敗しました: {e}")
+        notify("error", f"指示の送信に失敗しました: {e}")
         return False
 
 
 def format_date(saved_at_millis: int) -> str:
     dt = datetime.fromtimestamp(saved_at_millis / 1000, tz=timezone.utc).astimezone()
     return dt.strftime("%Y/%m/%d")
-
-
-# デザインモックアップの「カード左端の帯の色でフォルダを見分ける」表現を再現する配色。
-# ドラッグ&ドロップ自体は実装しない(TODO.md #6)が、色分けだけは独立して再現できる。
-FOLDER_TAB_PALETTE = ["#2f6f63", "#b3893f", "#4a72a8", "#7a5ba0", "#a34e69", "#4f7a3f", "#3f6b7a", "#8a5a30"]
-FOLDER_TAB_NEUTRAL = "#8b938c"
-
-
-def folder_tab_color(collection_id, collection_ids_sorted: list) -> str:
-    if collection_id is None or collection_id not in collection_ids_sorted:
-        return FOLDER_TAB_NEUTRAL
-    idx = collection_ids_sorted.index(collection_id)
-    return FOLDER_TAB_PALETTE[idx % len(FOLDER_TAB_PALETTE)]
 
 
 def site_domain(url: str) -> str:
@@ -429,93 +517,142 @@ def saved_year_month(saved_at_millis: int) -> tuple[int, int]:
     return dt.year, dt.month
 
 
-# ---- 画面 ----
+def article_text(a: dict, info: dict) -> str:
+    """カードに出す文。AI要約(最大3行の箇条書き)→1行要約→巡回で集めた説明文の順に探す。"""
+    text = a.get("summary") or a.get("excerpt") or info.get("desc") or ""
+    lines = [ln.strip().lstrip("*・-•").strip() for ln in text.splitlines()]
+    return " ".join(ln for ln in lines if ln)
+
+
+def text_width(text: str) -> float:
+    """見た目の幅(半角1.2・全角2)。カードの高さを決めるための目安。"""
+    return sum(2 if unicodedata.east_asian_width(c) in "FWA" else 1.2 for c in text)
+
+
+# カードの題名・説明の1行に入る幅の目安(1440px幅・4列のとき)。
+TITLE_LINE_WIDTH = 44
+TEXT_LINE_WIDTH = 50
+
+
+def card_size(a: dict, text: str, image: str | None) -> int:
+    """カードの高さ(格子の段数)。画像あり=3、説明が1行に収まらない=2、それ以外=1。"""
+    if image:
+        return 3
+    long_title = text_width(a["title"]) > TITLE_LINE_WIDTH
+    if text and (long_title or text_width(text) > TEXT_LINE_WIDTH):
+        return 2
+    return 1
+
+
+def article_link(a: dict, info: dict) -> str:
+    """記事を新しいタブで開く<a>の属性。リンク切れなら、Wayback Machineの保存版へ飛ばす。"""
+    href = wayback_url(a["url"], a["savedAt"]) if info.get("dead") else a["url"]
+    return f'href="{escape(href)}" target="_blank" rel="noopener"'
+
+
+def dead_html(info: dict, link: str) -> str:
+    if not info.get("dead"):
+        return ""
+    return f'<a class="sb-dead" {link} title="元のページは消えています。Wayback Machineの保存版を開きます">リンク切れ</a>'
+
+
+def one_line(html: str) -> str:
+    # 空行があるとMarkdownがHTMLの途中で段落を切ってしまうため、改行をすべて空白にする。
+    return " ".join(html.split())
+
+
+def picture_html(a: dict, info: dict, css_class: str, link: str) -> str:
+    """サイトのアイコンを敷き、その上に記事の画像を重ねる(画像が無い・読めないときはアイコンが見える)。"""
+    image = info.get("image")
+    img = f'<img src="{escape(image)}" alt="" loading="lazy" referrerpolicy="no-referrer">' if image else ""
+    icon = favicon_url(site_domain(a["url"]))
+    return f'<a class="{css_class}" {link} tabindex="-1" aria-hidden="true" style="--icon:url({icon})">{img}</a>'
+
+
+def row_html(a: dict, info: dict, text: str, mark_year: bool) -> str:
+    link = article_link(a, info)
+    saved = format_date(a["savedAt"])
+    date_html = f"<b>{saved[:4]}</b>{saved[4:]}" if mark_year else saved
+    site = escape(a.get("siteName") or site_domain(a["url"]))
+    dead = dead_html(info, link)
+    desc = f'<div class="sb-desc">{escape(text)}</div>' if text else ""
+    return one_line(
+        f'<div class="sb-row{" sb-tall" if text or info.get("image") else ""}"><div class="sb-date">{date_html}</div>'
+        f'{picture_html(a, info, "sb-slot", link)}'
+        f'<div style="min-width:0"><div class="sb-line"><a class="sb-name" {link}>{escape(a["title"])}</a>{dead}</div>{desc}'
+        f'<div class="sb-under"><span class="sb-from">{site}</span><span>{saved}</span>{dead}</div></div>'
+        f'<div class="sb-from">{site}</div></div>'
+    )
+
+
+def card_html(a: dict, info: dict, size: int, text: str, folder_name: str | None) -> str:
+    domain = site_domain(a["url"])
+    link = article_link(a, info)
+    parts = [f'<div class="sb-card sb-s{size}">']
+    if size == 3:
+        parts.append(picture_html(a, info, "sb-pic", link))
+    parts.append(f'<div class="sb-in"><a class="sb-title" {link}>{escape(a["title"])}</a>')
+    if text:
+        long_title = text_width(a["title"]) > TITLE_LINE_WIDTH
+        lines = {1: 1, 2: 5, 3: 2 if long_title else 3}[size]
+        parts.append(f'<div class="sb-text sb-l{lines}">{escape(text)}</div>')
+    parts.append('<div class="sb-meta">')
+    if domain:
+        parts.append(f'<img src="{favicon_url(domain)}" alt=""><span class="sb-site">{escape(a.get("siteName") or domain)}</span>')
+    parts.append(f'<span>{format_date(a["savedAt"])}</span>')
+    if folder_name:
+        parts.append(f"<span>{escape(folder_name)}</span>")
+    parts.append(dead_html(info, link))
+    parts.append("</div></div></div>")
+    return one_line("".join(parts))
+
+
+# ---- データ ----
 
 backup, source = load_data()
 enrich = load_enrich(source)
-if source != "GitHub":
-    st.info(
-        f"現在は{source}を表示しています。本番の記事を出すには、GitHub連携の設定(secrets)が必要です。"
-        "詳しくは「デプロイ手順.md」を参照してください。",
-        icon=":material/info:",
-    )
-
-st.title("スクラップブック")
-st.caption("AB Scrapbookに保存した記事を、PCのブラウザから閲覧・整理する")
 
 for key, default in (
     ("pending_moves", {}),
     ("pending_deletes", set()),
     ("confirm_delete_id", None),
+    ("save_url_input_seq", 0),
+    ("page", 1),
 ):
     if key not in st.session_state:
         st.session_state[key] = default
 
-# ---- URLを保存(ブックマークレット経由の保存フロー) ----
-# ブックマークレットは `?action=save&url=<現在のページURL>` を付けてこのページを新しいタブで開く。
-# 開いた時点で自動保存し、「保存する」をもう一度押さなくて済むようにしている。
-# トークンはブラウザ側に一切渡らず、書き込みは常にこのサーバー側で行う。
-qp = st.query_params
-prefill_url = qp.get("url", "").strip() if qp.get("action") == "save" else ""
 
-if "save_url_input_seq" not in st.session_state:
-    st.session_state["save_url_input_seq"] = 0
+# ---- 操作(ボタンや選択欄のコールバック) ----
+# コールバックが終わるとStreamlitが自動で再実行するため、この中でst.rerun()を呼ばない。
 
-
-def finish_save(url: str) -> None:
-    # st.success()の直後にst.rerun()すると再実行でメッセージが即座に消え、
-    # 一瞬しか表示されなくなるため、フラグに記録して再実行後の描画で表示する。
-    # クエリパラメータも消して、リロードしても同じURLが二重に保存されないようにする。
-    st.session_state["save_success"] = url
+def save_url(url: str) -> bool:
+    if not queue_command({"type": "save", "url": url}):
+        return False
+    notify("success", f"保存の指示を送信しました: `{url}`  \n次にスマホでAB Scrapbookを開くと取り込まれます。")
+    # 保存成功のたびに入力欄のキーを変えて別の部品扱いにする。同じキーのまま値を消すだけだと、
+    # ブラウザ側に残った入力値が復元されて消えないことがあるため。
     st.session_state["save_url_input_seq"] += 1
-    st.query_params.clear()
-    st.rerun()
+    # クエリパラメータも消して、リロードしても同じURLが二重に保存されないようにする。
+    for key in ("action", "url"):
+        st.query_params.pop(key, None)
+    return True
 
 
-# 自動保存は1つのURLにつき1回だけ試みる。送信に失敗しても再実行のたびに送り直さないよう
-# 試行済みとして記録し、URLは入力欄に残して「保存する」ボタンで手動で再送できるようにする。
-if prefill_url and st.session_state.get("auto_save_tried") != prefill_url:
-    st.session_state["auto_save_tried"] = prefill_url
-    if queue_command({"type": "save", "url": prefill_url}):
-        finish_save(prefill_url)
-
-with st.container(border=True):
-    st.markdown('<div class="url-save-marker"></div>', unsafe_allow_html=True)
-    st.caption("URLを保存")
-    save_col, btn_col = st.columns([5, 1], vertical_alignment="bottom")
-    with save_col:
-        # 保存成功のたびにキーを変えて別ウィジェット扱いにする。同じキーのまま
-        # session_stateを削除するだけだと、ブラウザ側に残った入力値が復元されて
-        # 消えないことがあるため。
-        url_value = st.text_input(
-            "保存したいページのURL",
-            value=prefill_url,
-            placeholder="保存したいページのURLを貼り付け、またはブックマークレットで開く",
-            key=f"save_url_input_{st.session_state['save_url_input_seq']}",
-            label_visibility="collapsed",
-        )
-    with btn_col:
-        save_clicked = st.button("保存する", type="primary", use_container_width=True)
-    if prefill_url:
-        # 自動保存に成功した場合は再実行でクエリパラメータが消えるため、ここに来るのは失敗したときだけ。
-        st.caption("ブックマークレットから開いたURLの自動保存に失敗しました。「保存する」で再送できます。")
-
-if save_clicked:
-    if not url_value.strip():
-        st.warning("URLを入力してください")
-    elif queue_command({"type": "save", "url": url_value.strip()}):
-        finish_save(url_value.strip())
-
-saved_url = st.session_state.pop("save_success", None)
-if saved_url:
-    st.success(f"保存の指示を送信しました: `{saved_url}`  \n次にスマホでAB Scrapbookを開くと取り込まれます。")
-
-st.divider()
+def on_save_click(input_key: str) -> None:
+    url = st.session_state.get(input_key, "").strip()
+    if url:
+        save_url(url)
+    else:
+        notify("warning", "URLを入力してください")
 
 
-# do_move / do_delete はボタンの on_click コールバックとして呼ばれる。コールバックが終わると
-# Streamlitが自動で再実行するため、この中でst.rerun()を呼んではいけない
-#(「Calling st.rerun() within a callback is a no-op.」の警告が出るだけで何も起きない)。
+def request_close_popover() -> None:
+    """「⋯」の窓を閉じる。記事が1件減ると、開いたままの窓の中身が次の記事に替わってしまうため。"""
+    st.session_state["_close_popover"] = st.session_state.get("_close_popover_seq", 0) + 1
+    st.session_state["_close_popover_seq"] = st.session_state["_close_popover"]
+
+
 def do_move(article_id: int, target_key) -> bool:
     target_collection_id = None if target_key == FOLDER_UNCLASSIFIED else target_key
     command = {"type": "move", "articleId": article_id, "collectionId": target_collection_id}
@@ -523,6 +660,7 @@ def do_move(article_id: int, target_key) -> bool:
         return False
     st.session_state.pending_moves[article_id] = target_collection_id
     st.session_state.confirm_delete_id = None
+    request_close_popover()
     st.toast(f"「{folder_names.get(target_key, '?')}」への移動を送信しました", icon=":material/drive_file_move:")
     return True
 
@@ -536,11 +674,85 @@ def on_move_select(article_id: int, current_key) -> None:
         st.session_state[widget_key] = current_key
 
 
+def current_folder(a: dict):
+    return a["collectionId"] if a["collectionId"] in folder_names else FOLDER_UNCLASSIFIED
+
+
+def on_drag_move() -> None:
+    """DRAG_JS が隠し入力欄に書いた「記事ID:しおりの番号:連番」を読んで移動する。"""
+    parts = st.session_state.get("drag_move", "").split(":")
+    st.session_state["drag_move"] = ""
+    try:
+        article_id, index = int(parts[0]), int(parts[1])
+        target_key = folder_options[index]
+    except (ValueError, IndexError):
+        return
+    article = next((a for a in arts if a["id"] == article_id), None)
+    if article is None or index < 1 or target_key == current_folder(article):
+        return
+    if do_move(article_id, target_key):
+        # 「すべて」を見ているときはカードが残るので、選択欄の表示も移動先に合わせる。
+        st.session_state[f"move_{article_id}"] = target_key
+
+
+def ask_delete(article_id: int) -> None:
+    # 削除した直後は、窓が閉じるまでの一瞬だけ次の記事の「削除」が同じ場所に出る。
+    # 続けて押した勢いで別の記事まで消さないよう、直前の削除から少しの間は受け付けない。
+    if time.time() - st.session_state.get("_deleted_at", 0) < DELETE_COOLDOWN_SEC:
+        return
+    st.session_state.confirm_delete_id = article_id
+    st.session_state["_confirm_asked_at"] = time.time()
+
+
+def is_confirming_delete(article_id: int) -> bool:
+    """「本当に削除しますか?」を出すか。押すのをやめて時間がたったら、最初の「削除」に戻す。"""
+    asked_at = st.session_state.get("_confirm_asked_at", 0)
+    return st.session_state.confirm_delete_id == article_id and time.time() - asked_at < CONFIRM_TIMEOUT_SEC
+
+
 def do_delete(article_id: int) -> None:
     if queue_command({"type": "delete", "articleId": article_id}):
         st.session_state.pending_deletes.add(article_id)
         st.session_state.confirm_delete_id = None
+        st.session_state["_deleted_at"] = time.time()
+        request_close_popover()
         st.toast("削除の指示を送信しました", icon=":material/delete:")
+
+
+def reshuffle() -> None:
+    st.session_state["shuffle_seed"] = random.randrange(1 << 30)
+
+
+def remember_view() -> None:
+    if st.session_state["view_mode"] == VIEW_LEDGER:
+        st.query_params["view"] = "list"
+    else:
+        st.query_params.pop("view", None)
+
+
+def go_to_page(target: int) -> None:
+    st.session_state["page"] = target
+    st.session_state["confirm_delete_id"] = None
+    seq = st.session_state.get("_scroll_seq", 0) + 1
+    st.session_state["_scroll_seq"] = seq
+    st.session_state["_scroll_to_list_top"] = seq
+
+
+# ---- URLを保存(ブックマークレット経由の保存フロー) ----
+# ブックマークレットは `?action=save&url=<現在のページURL>` を付けてこのページを新しいタブで開く。
+# 開いた時点で自動保存し、「保存する」をもう一度押さなくて済むようにしている。
+# トークンはブラウザ側に一切渡らず、書き込みは常にこのサーバー側で行う。
+qp = st.query_params
+prefill_url = qp.get("url", "").strip() if qp.get("action") == "save" else ""
+
+# 自動保存は1つのURLにつき1回だけ試みる。送信に失敗しても再実行のたびに送り直さないよう
+# 試行済みとして記録し、URLは入力欄に残して「保存する」ボタンで手動で再送できるようにする。
+if prefill_url and st.session_state.get("auto_save_tried") != prefill_url:
+    st.session_state["auto_save_tried"] = prefill_url
+    if save_url(prefill_url):
+        prefill_url = ""
+    else:
+        notify("warning", "ブックマークレットから開いたURLの自動保存に失敗しました。「保存する」で再送できます。")
 
 
 # 移動・削除の指示はまだGitHub上のlatest.jsonには反映されない(スマホが次に起動したときに反映される
@@ -561,75 +773,184 @@ arts = effective_articles(backup)
 folder_names: dict = {FOLDER_ALL: "すべて", FOLDER_UNCLASSIFIED: "未分類"}
 for c in backup["collections"]:
     folder_names[c["id"]] = c["name"]
-folder_options = [FOLDER_ALL, FOLDER_UNCLASSIFIED] + [c["id"] for c in backup["collections"]]
+folder_options = list(folder_names)
 
 folder_counts = {k: 0 for k in folder_options}
-for a in arts:
-    folder_counts[FOLDER_ALL] += 1
-    key = a["collectionId"] if a["collectionId"] in folder_counts else FOLDER_UNCLASSIFIED
-    folder_counts[key] += 1
-
 tag_counts: dict[str, int] = {}
 for a in arts:
+    folder_counts[FOLDER_ALL] += 1
+    folder_counts[a["collectionId"] if a["collectionId"] in folder_counts else FOLDER_UNCLASSIFIED] += 1
     for t in a.get("tags", []):
         tag_counts[t] = tag_counts.get(t, 0) + 1
-tag_options = sorted(tag_counts.keys(), key=lambda t: (-tag_counts[t], t))
+tag_options = sorted(tag_counts, key=lambda t: (-tag_counts[t], t))
 
-with st.sidebar:
-    query = st.text_input("検索", placeholder="タイトル・要約を検索", label_visibility="collapsed")
 
-    st.subheader("フォルダ")
+# 記事のカード(行)を上のしおりへドラッグして移動する。Streamlitにはドラッグの部品が無いため、
+# 親ドキュメントで操作を受け取り、結果を隠し入力欄(drag_move)に書き込んでPython側へ渡す。
+# 書き込み用トークンはブラウザに渡らず、送信はいつもどおりサーバー側のdo_moveが行う。
+# iframeが作り直されたときに二重に反応しないよう、前回の登録を外してから付け直す。
+DRAG_JS = """
+<script>
+(function () {
+  var win = window.parent, doc = win.document, root = doc.documentElement;
+  if (win.__sbDragCleanup) { try { win.__sbDragCleanup(); } catch (e) {} }
+  var item = null, seq = Date.now();
+  var ITEM = '[class*="st-key-card"], [class*="st-key-row_"]';
+  function closest(target, selector) { return target && target.closest ? target.closest(selector) : null; }
+  function tabs() { return Array.prototype.slice.call(doc.querySelectorAll('.st-key-cover_tabs [data-baseweb="radio"]')); }
+  function tabAt(e) { var t = closest(e.target, '.st-key-cover_tabs [data-baseweb="radio"]'); return t && t.classList.contains('sb-droppable') ? t : null; }
+  function mark(tab) { tabs().forEach(function (t) { t.classList.toggle('sb-over', t === tab); }); }
+  function articleId(el) { var m = /st-key-(?:card\\d|row)_(\\d+)/.exec(el.className); return m && m[1]; }
+  function onDown(e) {
+    var el = closest(e.target, ITEM);
+    // 入力欄やボタンの上から始めた操作は、ドラッグにしない。
+    if (el) { el.draggable = !closest(e.target, 'button, input, [data-baseweb="select"]'); }
+  }
+  function onStart(e) {
+    var el = closest(e.target, ITEM);
+    if (!el || !articleId(el)) { return; }
+    item = el;
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', articleId(el));
+    var box = el.getBoundingClientRect();
+    e.dataTransfer.setDragImage(el, Math.min(e.clientX - box.left, box.width), Math.min(e.clientY - box.top, box.height));
+    // dragstartの最中に見た目を変えるとChromeがドラッグを取り消すことがあるので、一拍おく。
+    win.setTimeout(function () {
+      if (!item) { return; }
+      root.classList.add('sb-dragging'); item.classList.add('sb-dragged');
+      // 「すべて」(先頭)と、いま開いているフォルダには落とせない。
+      tabs().forEach(function (t, i) { t.classList.toggle('sb-droppable', i > 0 && !t.querySelector('input').checked); });
+    }, 0);
+  }
+  function onOver(e) {
+    if (!item) { return; }
+    var tab = tabAt(e); mark(tab);
+    if (tab) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }
+  }
+  function finish() {
+    root.classList.remove('sb-dragging');
+    if (item) { item.classList.remove('sb-dragged'); item.draggable = false; }
+    tabs().forEach(function (t) { t.classList.remove('sb-over', 'sb-droppable'); });
+    item = null;
+  }
+  function onDrop(e) {
+    if (!item) { return; }
+    var tab = tabAt(e), id = articleId(item), index = tabs().indexOf(tab);
+    if (tab) { e.preventDefault(); }
+    finish();
+    var input = doc.querySelector('.st-key-drag_move input');
+    if (!tab || !input) { return; }
+    // Reactに変更として気づかせるため、標準のsetterで書いてからinputイベントを送る。
+    Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value').set.call(input, id + ':' + index + ':' + (++seq));
+    input.dispatchEvent(new win.Event('input', { bubbles: true }));
+    // st.text_inputは、欄からフォーカスが外れたときに値を確定してPython側へ送る。
+    win.setTimeout(function () { input.dispatchEvent(new win.FocusEvent('focusout', { bubbles: true })); }, 50);
+  }
+  var events = [['pointerdown', onDown], ['dragstart', onStart], ['dragover', onOver], ['drop', onDrop], ['dragend', finish]];
+  events.forEach(function (x) { doc.addEventListener(x[0], x[1], true); });
+  win.__sbDragCleanup = function () { finish(); events.forEach(function (x) { doc.removeEventListener(x[0], x[1], true); }); };
+})();
+</script>
+"""
+
+
+# ---- 表紙 ----
+
+with st.container(key="cover_top", horizontal=True):
+    st.markdown('<div class="sb-brand">スクラップブック</div>', unsafe_allow_html=True)
+    query = st.text_input(
+        "検索", placeholder="タイトル・要約を検索", key="query", icon=":material/search:", label_visibility="collapsed"
+    )
+    url_input_key = f"save_url_input_{st.session_state['save_url_input_seq']}"
+    st.text_input(
+        "保存するページのURL",
+        value=prefill_url,
+        placeholder="保存するページのURL",
+        key=url_input_key,
+        label_visibility="collapsed",
+    )
+    st.button("保存する", key="save_button", on_click=on_save_click, args=(url_input_key,))
+    st.radio("配色", options=["ライト", "ダーク"], key="theme_mode", horizontal=True, label_visibility="collapsed")
+
+with st.container(key="cover_tabs"):
     # 未整理の記事を片付けるのが主な使い方なので、初回表示は「すべて」ではなく「未分類」を選ぶ。
-    # (keyを付けているため、indexが効くのはsession_stateがまだ無い初回表示のときだけ。)
+    keep_choice("selected_folder", FOLDER_UNCLASSIFIED, folder_options)
     selected_folder = st.radio(
         "フォルダ",
         options=folder_options,
-        format_func=lambda k: f"{folder_names.get(k, '?')} ({folder_counts.get(k, 0)})",
-        index=folder_options.index(FOLDER_UNCLASSIFIED),
+        format_func=lambda k: f"**{folder_counts[k]:,}** {folder_names[k]}",
         key="selected_folder",
+        horizontal=True,
         label_visibility="collapsed",
     )
 
-    st.subheader("タグ")
+# DRAG_JSの書き込み先。画面には見せない。
+st.text_input("ドラッグ移動の受け取り", key="drag_move", label_visibility="collapsed", on_change=on_drag_move)
+components.html(DRAG_JS, height=0)
+
+with st.container(key="notices"):
+    if source != "GitHub":
+        st.info(
+            f"現在は{source}を表示しています。本番の記事を出すには、GitHub連携の設定(secrets)が必要です。"
+            "詳しくは「デプロイ手順.md」を参照してください。"
+        )
+    for kind, text in st.session_state.pop("notices", []):
+        {"error": st.error, "warning": st.warning, "success": st.success}[kind](text)
+
+# ページ送り後にここまでスクロールを戻す。
+st.markdown('<div class="sb-list-top"></div>', unsafe_allow_html=True)
+
+
+# ---- 絞り込みの帯 ----
+
+def in_folder(a: dict) -> bool:
+    return selected_folder in (FOLDER_ALL, current_folder(a))
+
+
+# 年と月の件数は、開いているフォルダの中の数。0件の年も選択肢には残し、
+# フォルダを切り替えても選んだ年が外れないようにする。
+year_counts: dict[int, int] = {}
+month_counts: dict[tuple[int, int], int] = {}
+for a in arts:
+    y, m = saved_year_month(a["savedAt"])
+    hit = 1 if in_folder(a) else 0
+    year_counts[y] = year_counts.get(y, 0) + hit
+    month_counts[(y, m)] = month_counts.get((y, m), 0) + hit
+
+bar = st.container(key="bar", horizontal=True)
+with bar:
+    count_slot = st.empty()  # 件数は絞り込みの結果が出てから入れる
+    st.session_state["selected_tags"] = [t for t in st.session_state.get("selected_tags", []) if t in tag_counts]
     selected_tags = st.multiselect(
         "タグ",
         options=tag_options,
         format_func=lambda t: f"{t} ({tag_counts[t]})",
-        placeholder="タグで絞り込み(入力して検索)",
+        placeholder="タグ",
         key="selected_tags",
         label_visibility="collapsed",
     )
-    st.caption(f"タグは{len(tag_options)}件あります。入力すると絞り込めます。")
-
-    st.subheader("保存した時期")
-    year_counts: dict[int, int] = {}
-    for a in arts:
-        y, _m = saved_year_month(a["savedAt"])
-        year_counts[y] = year_counts.get(y, 0) + 1
-    year_options = [None] + sorted(year_counts, reverse=True)
+    # Streamlitの選択欄はNoneを「未選択」と扱うので、「すべて」は0で表す。
+    year_options = [0] + sorted(year_counts, reverse=True)
+    keep_choice("selected_year", 0, year_options)
     selected_year = st.selectbox(
         "年",
         options=year_options,
-        format_func=lambda y: "すべての年" if y is None else f"{y}年 ({year_counts[y]})",
+        format_func=lambda y: "すべての年" if y == 0 else f"{y}年 ({year_counts[y]:,})",
         key="selected_year",
         label_visibility="collapsed",
     )
-    selected_month = None
-    if selected_year is not None:
-        month_counts: dict[int, int] = {}
-        for a in arts:
-            y, m = saved_year_month(a["savedAt"])
-            if y == selected_year:
-                month_counts[m] = month_counts.get(m, 0) + 1
+    selected_month = 0
+    if selected_year:
+        month_options = [0] + sorted(m for y, m in month_counts if y == selected_year)
+        month_key = f"selected_month_{selected_year}"
+        keep_choice(month_key, 0, month_options)
         selected_month = st.selectbox(
             "月",
-            options=[None] + sorted(month_counts),
-            format_func=lambda m: "すべての月" if m is None else f"{m}月 ({month_counts[m]})",
-            key=f"selected_month_{selected_year}",
+            options=month_options,
+            format_func=lambda m: "すべての月" if m == 0 else f"{m}月 ({month_counts[(selected_year, m)]:,})",
+            key=month_key,
             label_visibility="collapsed",
         )
-
-    st.subheader("並び順")
     sort_order = st.radio(
         "並び順",
         options=["新しい順", "古い順", "シャッフル"],
@@ -640,28 +961,38 @@ with st.sidebar:
     if sort_order == "シャッフル":
         # 並びはシードで固定し、移動・削除などの再実行のたびに並びが変わらないようにする。
         if "shuffle_seed" not in st.session_state:
-            st.session_state["shuffle_seed"] = random.randrange(1 << 30)
-        if st.button("🔀 並べ直す", use_container_width=True):
-            st.session_state["shuffle_seed"] = random.randrange(1 << 30)
-            st.session_state["page"] = 1
+            reshuffle()
+        st.button("並べ直す", key="reshuffle", on_click=reshuffle)
+    # 壁=画像を眺める、台帳=1件1行で多く見渡して片付ける。選んだ方はURLに残し、
+    # 再読み込みやブックマークでも同じ見せ方で開くようにする。
+    keep_choice("view_mode", VIEW_LEDGER if qp.get("view") == "list" else VIEW_WALL, [VIEW_WALL, VIEW_LEDGER])
+    view_mode = st.radio(
+        "見せ方",
+        options=[VIEW_WALL, VIEW_LEDGER],
+        key="view_mode",
+        horizontal=True,
+        label_visibility="collapsed",
+        on_change=remember_view,
+    )
+
+
+query_text = query.strip().lower()
 
 
 def matches(a: dict) -> bool:
-    if selected_folder == FOLDER_UNCLASSIFIED:
-        if a["collectionId"] is not None:
-            return False
-    elif selected_folder != FOLDER_ALL:
-        if a["collectionId"] != selected_folder:
-            return False
+    if not in_folder(a):
+        return False
     if selected_tags and not set(selected_tags).issubset(set(a.get("tags", []))):
         return False
-    if selected_year is not None:
+    if selected_year:
         y, m = saved_year_month(a["savedAt"])
-        if y != selected_year or (selected_month is not None and m != selected_month):
+        if y != selected_year or (selected_month and m != selected_month):
             return False
-    if query.strip():
-        haystack = " ".join([a["title"], a.get("summary") or "", a.get("excerpt") or ""]).lower()
-        if query.strip().lower() not in haystack:
+    if query_text:
+        # カードに出している説明文(desc)でも見つかるようにする。
+        desc = enrich.get(a["url"], {}).get("desc") or ""
+        haystack = " ".join([a["title"], a.get("summary") or "", a.get("excerpt") or "", desc]).lower()
+        if query_text not in haystack:
             return False
     return True
 
@@ -675,32 +1006,115 @@ elif sort_order == "シャッフル":
     seed = st.session_state["shuffle_seed"]
     visible.sort(key=lambda a: random.Random(f"{seed}-{a['id']}").random())
 
-header_title = "すべての記事" if selected_folder == FOLDER_ALL else folder_names.get(selected_folder, "?")
-# ページ送り後にここまでスクロールを戻す(見出し・件数・ページ送りボタンごと画面に入る)。
-st.markdown('<div class="sb-list-top"></div>', unsafe_allow_html=True)
-st.markdown(f"**{header_title}**")
-
 # 記事が数千件規模になると、1件ごとにポップオーバー等の重いウィジェットを持つカードを
 # 一度に全件描画すると画面が固まったようになるため、ページ送りで表示件数を区切る。
 ARTICLES_PER_PAGE = 50
 filter_key = (
-    selected_folder, tuple(sorted(selected_tags)), query.strip(),
+    selected_folder, tuple(sorted(selected_tags)), query_text,
     selected_year, selected_month, sort_order, st.session_state.get("shuffle_seed"),
 )
 if st.session_state.get("_filter_key") != filter_key:
     st.session_state["_filter_key"] = filter_key
+    st.session_state["confirm_delete_id"] = None
     st.session_state["page"] = 1
 
 total_pages = max(1, -(-len(visible) // ARTICLES_PER_PAGE))
-page = min(max(st.session_state.get("page", 1), 1), total_pages)
+page = min(max(st.session_state["page"], 1), total_pages)
 st.session_state["page"] = page
 page_start = (page - 1) * ARTICLES_PER_PAGE
 page_articles = visible[page_start : page_start + ARTICLES_PER_PAGE]
 
-st.caption(f"{len(arts)}件中 {len(visible)}件が該当({page}/{total_pages}ページ目、{len(page_articles)}件を表示)")
+count_text = f"{len(visible):,}件中 {page_start + 1:,}–{page_start + len(page_articles):,}件" if visible else "0件"
+count_slot.markdown(f'<div class="sb-count">{count_text}</div>', unsafe_allow_html=True)
+
+
+def render_pager(position: str) -> None:
+    with st.container(key=f"pager_{position}", horizontal=True):
+        st.button("前へ", disabled=page <= 1, key=f"prev_{position}", on_click=go_to_page, args=(page - 1,))
+        st.markdown(f'<div class="sb-page">{page} / {total_pages}</div>', unsafe_allow_html=True)
+        st.button("次へ", disabled=page >= total_pages, key=f"next_{position}", on_click=go_to_page, args=(page + 1,))
+
+
+with bar:
+    render_pager("top")
+
+
+# ---- 記事 ----
+
+move_options = [k for k in folder_options if k != FOLDER_ALL]
 
 if not visible:
-    st.info("条件に一致する記事がありません。")
+    st.markdown('<div class="sb-none">条件に一致する記事がありません。</div>', unsafe_allow_html=True)
+
+
+def render_move_select(a: dict, show_label: bool) -> None:
+    current = current_folder(a)
+    st.selectbox(
+        "フォルダ",
+        options=move_options,
+        index=move_options.index(current),
+        format_func=lambda k: folder_names.get(k, "?"),
+        key=f"move_{a['id']}",
+        label_visibility="visible" if show_label else "collapsed",
+        on_change=on_move_select,
+        args=(a["id"], current),
+    )
+
+
+def render_delete_button(a: dict) -> None:
+    article_id = a["id"]
+    if is_confirming_delete(article_id):
+        st.button(
+            "本当に削除しますか?",
+            key=f"del_confirm_{article_id}",
+            use_container_width=True,
+            on_click=do_delete,
+            args=(article_id,),
+        )
+    else:
+        st.button("削除", key=f"del_{article_id}", use_container_width=True, on_click=ask_delete, args=(article_id,))
+
+
+def render_wall() -> None:
+    with st.container(key="wall"):
+        for a in page_articles:
+            info = enrich.get(a["url"], {})
+            text = article_text(a, info)
+            size = card_size(a, text, info.get("image"))
+            # フォルダで絞っているときは、どの記事も同じフォルダなので名前を出さない。
+            folder_label = folder_names[current_folder(a)] if selected_folder == FOLDER_ALL else None
+            # keyの数字(段数)をCSSが読み、格子の高さを決める。
+            with st.container(key=f"card{size}_{a['id']}"):
+                st.markdown(card_html(a, info, size, text, folder_label), unsafe_allow_html=True)
+                with st.popover("移動・削除", icon=":material/more_horiz:"):
+                    render_move_select(a, show_label=True)
+                    render_delete_button(a)
+
+
+def render_ledger() -> None:
+    previous_year = None
+    with st.container(key="ledger"):
+        for a in page_articles:
+            info = enrich.get(a["url"], {})
+            year, _month = saved_year_month(a["savedAt"])
+            # 年が変わる行だけ年を太字にする。シャッフル中は毎行変わって意味が無いので付けない。
+            mark_year = year != previous_year and sort_order != "シャッフル"
+            previous_year = year
+            with st.container(key=f"row_{a['id']}"):
+                st.markdown(row_html(a, info, article_text(a, info), mark_year), unsafe_allow_html=True)
+                render_move_select(a, show_label=False)
+                with st.popover("削除", icon=":material/more_horiz:"):
+                    render_delete_button(a)
+
+
+if page_articles:
+    if view_mode == VIEW_LEDGER:
+        render_ledger()
+    else:
+        render_wall()
+
+if total_pages > 1:
+    render_pager("bottom")
 
 
 # StreamlitにはPython側から画面のスクロール位置を動かすAPIが無いため、高さ0のiframe
@@ -722,11 +1136,11 @@ SCROLL_TO_LIST_TOP_JS = """
       if (tries++ < 40) { parentWin.setTimeout(scrollToListTop, 50); }
       return;
     }
-    // 「URLを保存」ボックスは画面上部に固定表示(sticky)されるため、その高さと
-    // Streamlitヘッダー(60px)のぶんだけ手前で止めないと一覧の先頭が隠れてしまう。
-    var stickyBox = doc.querySelector(".url-save-marker");
-    stickyBox = stickyBox ? stickyBox.closest("div[data-testid='stVerticalBlock']") : null;
-    var offset = 60 + (stickyBox ? stickyBox.getBoundingClientRect().height : 0) + 8;
+    // 表紙の上段は画面上部に固定表示(sticky)される(幅の狭い画面では固定しない)。
+    // その高さのぶん手前で止めないと、一覧の先頭が隠れてしまう。
+    var cover = doc.querySelector(".st-key-cover_top");
+    var sticky = cover && parentWin.getComputedStyle(cover.parentElement).position === "sticky";
+    var offset = sticky ? cover.getBoundingClientRect().height : 0;
     // スクロールしている器はwindowではなくStreamlitの本文領域なので、
     // アンカーから遡って実際にスクロールできる祖先を探す。
     var box = anchor.parentElement;
@@ -748,118 +1162,21 @@ SCROLL_TO_LIST_TOP_JS = """
 </script>
 """
 
+# 窓の外を押したのと同じ合図を送って、「⋯」の窓を閉じる(Python側から閉じる手段が無いため)。
+CLOSE_POPOVER_JS = """
+<script>
+(function () {
+  var seq = __SEQ__, win = window.parent;
+  ["pointerdown", "mousedown", "mouseup", "click"].forEach(function (type) {
+    win.document.body.dispatchEvent(new win.MouseEvent(type, { bubbles: true }));
+  });
+})();
+</script>
+"""
 
-def request_scroll_to_list_top() -> None:
-    seq = st.session_state.get("_scroll_seq", 0) + 1
-    st.session_state["_scroll_seq"] = seq
-    st.session_state["_scroll_to_list_top"] = seq
-
-
-def render_pagination(position: str) -> None:
-    if total_pages <= 1:
-        return
-    prev_col, mid_col, next_col = st.columns([1, 2, 1])
-    with prev_col:
-        if st.button("← 前へ", disabled=page <= 1, use_container_width=True, key=f"prev_{position}_{page}"):
-            st.session_state["page"] = page - 1
-            request_scroll_to_list_top()
-            st.rerun()
-    with mid_col:
-        st.markdown(
-            f'<div style="text-align:center; padding-top:0.4rem;">{page} / {total_pages} ページ</div>',
-            unsafe_allow_html=True,
-        )
-    with next_col:
-        if st.button("次へ →", disabled=page >= total_pages, use_container_width=True, key=f"next_{position}_{page}"):
-            st.session_state["page"] = page + 1
-            request_scroll_to_list_top()
-            st.rerun()
-
-
-render_pagination("top")
-
-move_options = [FOLDER_UNCLASSIFIED] + [c["id"] for c in backup["collections"]]
-collection_ids_sorted = sorted(c["id"] for c in backup["collections"])
-
-for a in page_articles:
-    with st.container(border=True):
-        tab_color = folder_tab_color(a["collectionId"], collection_ids_sorted)
-        st.markdown(f'<div class="sb-tab" style="background:{tab_color}"></div>', unsafe_allow_html=True)
-
-        cols = st.columns([1.4, 9, 1], vertical_alignment="top")
-        domain = site_domain(a["url"])
-        info = enrich.get(a["url"], {})
-        dead = bool(info.get("dead"))
-        # リンク切れの記事は、開いても何も読めないのでWayback Machineの保存版へ飛ばす。
-        href = wayback_url(a["url"], a["savedAt"]) if dead else a["url"]
-
-        with cols[0]:
-            image = info.get("image")
-            img_html = (
-                f'<img src="{escape(image)}" alt="" loading="lazy" referrerpolicy="no-referrer">' if image else ""
-            )
-            st.markdown(
-                f'<a href="{escape(href)}" target="_blank" rel="noopener">'
-                f'<div class="sb-thumb" style="background-image:url({favicon_url(domain)})">{img_html}</div></a>',
-                unsafe_allow_html=True,
-            )
-
-        with cols[1]:
-            st.markdown(
-                f'<a class="sb-title" href="{escape(href)}" target="_blank" rel="noopener">{escape(a["title"])}</a>',
-                unsafe_allow_html=True,
-            )
-            meta_parts = [a.get("siteName") or domain, format_date(a["savedAt"])]
-            dead_html = '<span class="sb-dead" title="元のページは消えています。クリックするとWayback Machineの保存版を開きます">リンク切れ・保存版を開く</span>' if dead else ""
-            st.markdown(
-                f'<div class="sb-meta"><img class="sb-favicon" src="{favicon_url(domain)}" alt="">'
-                f'{escape(" ・ ".join(p for p in meta_parts if p))}{dead_html}</div>',
-                unsafe_allow_html=True,
-            )
-
-            excerpt = a.get("summary") or a.get("excerpt") or ""
-            if excerpt:
-                # summary はAI要約(最大3行の箇条書き、AB Scrapbook側のTHREE_BULLETS出力)、
-                # excerpt は1行要約(ONE_BULLET)。複数行あるときは1行ずつ表示する。
-                lines = [ln.strip().lstrip("*・-•").strip() for ln in excerpt.splitlines() if ln.strip()]
-                if len(lines) > 1:
-                    html = "".join(f'<div class="sb-excerpt">・{escape(ln)}</div>' for ln in lines)
-                else:
-                    html = f'<div class="sb-excerpt">{escape(lines[0] if lines else excerpt)}</div>'
-                st.markdown(html, unsafe_allow_html=True)
-
-        with cols[2]:
-            with st.popover("⋯", use_container_width=True):
-                current = a["collectionId"] if a["collectionId"] is not None else FOLDER_UNCLASSIFIED
-
-                st.caption("移動")
-                st.selectbox(
-                    "移動先",
-                    options=move_options,
-                    index=move_options.index(current) if current in move_options else 0,
-                    format_func=lambda k: folder_names.get(k, "?"),
-                    key=f"move_{a['id']}",
-                    label_visibility="collapsed",
-                    on_change=on_move_select,
-                    args=(a["id"], current),
-                )
-
-                st.divider()
-                if st.session_state.confirm_delete_id == a["id"]:
-                    st.button(
-                        "本当に削除しますか?",
-                        key=f"del_confirm_{a['id']}",
-                        type="primary",
-                        use_container_width=True,
-                        on_click=do_delete,
-                        args=(a["id"],),
-                    )
-                else:
-                    if st.button("削除", key=f"del_{a['id']}", use_container_width=True):
-                        st.session_state.confirm_delete_id = a["id"]
-                        st.rerun()
-
-render_pagination("bottom")
+close_seq = st.session_state.pop("_close_popover", None)
+if close_seq is not None:
+    components.html(CLOSE_POPOVER_JS.replace("__SEQ__", str(close_seq)), height=0)
 
 # ページ送りの直後だけ、記事一覧の先頭までスクロールし直す。すべて描画し終えてから
 # 動かしたいので、スクリプトの最後で呼ぶ。
