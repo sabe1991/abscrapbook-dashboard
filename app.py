@@ -207,6 +207,16 @@ html, body, .stApp, [data-testid="stMain"] { background: var(--ground) !importan
 .sb-dragging .st-key-cover_tabs [data-baseweb="radio"]:not(.sb-droppable) { opacity: .45; }
 .st-key-cover_tabs [data-baseweb="radio"].sb-over { background: var(--cream) !important; color: var(--on-cream) !important; height: 76px; }
 .sb-dragged { opacity: .4; }
+/* ドラッグ中にポインタへ付いてくる小さな札。ブラウザが絵として写し取るので、画面の外に置く。 */
+.sb-ghost { position: fixed; top: -200px; left: 0; padding: 24px 0 0 12px; pointer-events: none; }
+.sb-ghost-chip {
+  display: flex; align-items: center; gap: 6px; box-sizing: border-box; max-width: 168px; height: 36px; padding: 4px 8px 4px 4px;
+  border-radius: 8px; background: var(--float); color: var(--ink); border: 1px solid var(--outline);
+  font: 600 12px/1.3 "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif;
+}
+.sb-ghost-chip img { flex: none; width: 38px; height: 26px; object-fit: cover; border-radius: 5px; }
+.sb-ghost-chip img.sb-ghost-icon { width: 18px; height: 18px; margin-left: 4px; object-fit: contain; }
+.sb-ghost-chip span { min-width: 0; padding-left: 2px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 [class*="st-key-card"][draggable="true"], [class*="st-key-row_"][draggable="true"] { cursor: grab; }
 
 /* ==== 絞り込みの帯 ==== */
@@ -794,13 +804,29 @@ DRAG_JS = """
 (function () {
   var win = window.parent, doc = win.document, root = doc.documentElement;
   if (win.__sbDragCleanup) { try { win.__sbDragCleanup(); } catch (e) {} }
-  var item = null, seq = Date.now();
+  var item = null, ghost = null, seq = Date.now();
   var ITEM = '[class*="st-key-card"], [class*="st-key-row_"]';
   function closest(target, selector) { return target && target.closest ? target.closest(selector) : null; }
   function tabs() { return Array.prototype.slice.call(doc.querySelectorAll('.st-key-cover_tabs [data-baseweb="radio"]')); }
   function tabAt(e) { var t = closest(e.target, '.st-key-cover_tabs [data-baseweb="radio"]'); return t && t.classList.contains('sb-droppable') ? t : null; }
   function mark(tab) { tabs().forEach(function (t) { t.classList.toggle('sb-over', t === tab); }); }
   function articleId(el) { var m = /st-key-(?:card\\d|row)_(\\d+)/.exec(el.className); return m && m[1]; }
+  function makeGhost(el) {
+    var wrap = doc.createElement('div'), chip = doc.createElement('div'), name = doc.createElement('span');
+    wrap.className = 'sb-ghost'; chip.className = 'sb-ghost-chip';
+    // 読み込めている画像だけを使い、無ければサイトのアイコンにする。
+    var img = Array.prototype.slice.call(el.querySelectorAll('.sb-pic img, .sb-slot img, .sb-meta img'))
+      .filter(function (i) { return i.complete && i.naturalWidth > 0; })[0];
+    if (img) {
+      var small = img.cloneNode(); small.removeAttribute('loading');
+      if (img.closest('.sb-meta')) { small.className = 'sb-ghost-icon'; }
+      chip.appendChild(small);
+    }
+    var title = el.querySelector('.sb-title, .sb-name');
+    name.textContent = title ? title.textContent : '';
+    chip.appendChild(name); wrap.appendChild(chip); doc.body.appendChild(wrap);
+    return wrap;
+  }
   function onDown(e) {
     var el = closest(e.target, ITEM);
     // 入力欄やボタンの上から始めた操作は、ドラッグにしない。
@@ -812,8 +838,10 @@ DRAG_JS = """
     item = el;
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', articleId(el));
-    var box = el.getBoundingClientRect();
-    e.dataTransfer.setDragImage(el, Math.min(e.clientX - box.left, box.width), Math.min(e.clientY - box.top, box.height));
+    // カードのままだと大きくてしおりが隠れるので、小さな札に替える。札の左上の余白の角を
+    // ポインタに合わせ、札がポインタの右下に来るようにする(狙う場所を隠さないため)。
+    ghost = makeGhost(el);
+    e.dataTransfer.setDragImage(ghost, 0, 0);
     // dragstartの最中に見た目を変えるとChromeがドラッグを取り消すことがあるので、一拍おく。
     win.setTimeout(function () {
       if (!item) { return; }
@@ -828,6 +856,7 @@ DRAG_JS = """
     if (tab) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }
   }
   function finish() {
+    if (ghost) { ghost.remove(); ghost = null; }
     root.classList.remove('sb-dragging');
     if (item) { item.classList.remove('sb-dragged'); item.draggable = false; }
     tabs().forEach(function (t) { t.classList.remove('sb-over', 'sb-droppable'); });
