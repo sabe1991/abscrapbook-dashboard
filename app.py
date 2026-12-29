@@ -570,7 +570,8 @@ def card_html(a: dict, info: dict, size: int, text: str, folder_name: str | None
     domain = site_domain(a["url"])
     link = article_link(a, info)
     raw = " sb-raw" if is_raw_url(a["title"]) else ""
-    parts = [f'<div class="sb-card sb-s{size}">']
+    # sb-fは画像が無いときの段数。画像を読めなかったとき、broken_image.jsがこの高さまで詰める。
+    parts = [f'<div class="sb-card sb-s{size} sb-f{card_size(a, text, None)}">']
     if size == 3:
         parts.append(picture_html(a, info, "sb-pic", link))
     parts.append(f'<div class="sb-in"><a class="sb-title{raw}" {link}>{escape(display_title(a))}</a>')
@@ -1059,6 +1060,7 @@ with st.container(key="cover_tabs"):
 # drag.jsの書き込み先。画面には見せない。
 st.text_input("ドラッグ移動の受け取り", key="drag_move", label_visibility="collapsed", on_change=on_drag_move)
 run_js("drag.js")
+run_js("broken_image.js")
 
 with st.container(key="notices"):
     if source != "GitHub":
