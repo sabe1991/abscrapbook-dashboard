@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import time
 from dataclasses import dataclass, field
 
 import requests
+
+# 読み込んだときのファイルの更新時刻。app.pyが、古い版を使い続けていないかを確かめる。
+LOADED_MTIME = os.path.getmtime(__file__)
 
 API_BASE = "https://api.github.com"
 PUT_ATTEMPTS = 3

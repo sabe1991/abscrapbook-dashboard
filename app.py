@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import importlib
 import json
 import os
 import random
@@ -38,7 +39,14 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 import streamlit as st
 import streamlit.components.v1 as components
 
-from github_client import RepoConfig, commit_files, get_json, list_json, put_json
+import github_client
+
+# 公開先(Streamlit Cloud)は、更新を反映してもサーバーを動かしたままにするので、読み込み済みの
+# モジュールが古いまま残り、app.pyだけが新しくなって起動できないことがある。ファイルと食い違っていたら読み直す。
+if getattr(github_client, "LOADED_MTIME", None) != os.path.getmtime(github_client.__file__):
+    importlib.reload(github_client)
+
+from github_client import RepoConfig, commit_files, get_json, list_json, put_json  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # ローカル開発時は dashboard/ の1つ上(プロジェクト直下)、
