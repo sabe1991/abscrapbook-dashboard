@@ -60,6 +60,8 @@ st.set_page_config(page_title="スクラップブックダッシュボード", p
 
 # 画面は「しおりの壁」: 上の表紙にフォルダのしおりを並べ、下に記事を4列で敷き詰める。
 # 配色はスマホアプリ(ABScrapbook の values/colors.xml・values-night/colors.xml)にそろえている。
+# ただしダークの面の色は、PCの大きな画面だとカードと背景の境目が見えないため、アプリより明るくし、
+# カードの縁(edge)も付けている。
 # 選択中を示すのは橙の塗り(sel)だけにし、ほかの用途に使わない。
 PALETTE = {
     "light": {
@@ -67,7 +69,7 @@ PALETTE = {
         "cover-field": "rgba(58,14,10,.42)", "cream": "#FFF6E4", "on-cream": "#5C1F1C",
         "sel": "#F0A877", "on-sel": "#4A1C0C",
         "ground": "#F8EEE5", "surface": "#FFFFFF", "field": "#F8EEE5", "float": "#FFFBF7",
-        "ink": "#241815", "ink-2": "#6B5A52", "line": "#E3D3C7", "outline": "#A08B7F",
+        "ink": "#241815", "ink-2": "#6B5A52", "line": "#E3D3C7", "edge": "transparent", "outline": "#A08B7F",
         "primary": "#8A3A2E", "danger": "#A8001F", "on-danger": "#FFFFFF",
         "shadow": "0 6px 24px rgba(58,14,10,.22)", "scheme": "light",
     },
@@ -75,8 +77,8 @@ PALETTE = {
         "cover-start": "#83401F", "cover-end": "#481A1C", "on-cover": "#FFFFFF",
         "cover-field": "rgba(20,6,4,.42)", "cream": "#FFDCC8", "on-cream": "#4A1C0C",
         "sel": "#F0A877", "on-sel": "#4A1C0C",
-        "ground": "#15100E", "surface": "#1F1714", "field": "#2C221E", "float": "#2C221E",
-        "ink": "#EEE2DB", "ink-2": "#B9A79E", "line": "#43352F", "outline": "#8C7A71",
+        "ground": "#15100E", "surface": "#2B211D", "field": "#3A2E29", "float": "#352A25",
+        "ink": "#EEE2DB", "ink-2": "#B9A79E", "line": "#4D3E37", "edge": "#55453D", "outline": "#8C7A71",
         "primary": "#F0A877", "danger": "#FF9DAA", "on-danger": "#4D0005",
         "shadow": "0 6px 24px rgba(0,0,0,.6)", "scheme": "dark",
     },
@@ -251,7 +253,7 @@ html, body, .stApp, [data-testid="stMain"] { background: var(--ground) !importan
 .st-key-wall [class*="st-key-card"] :is([data-testid="stMarkdown"], [data-testid="stMarkdownContainer"]) {
   display: grid !important; grid-template: minmax(0, 1fr) / minmax(0, 1fr); width: 100% !important; height: 100% !important;
 }
-.st-key-wall [class*="st-key-card"] { position: relative; gap: 0 !important; background: var(--surface); border-radius: 10px; }
+.st-key-wall [class*="st-key-card"] { position: relative; gap: 0 !important; background: var(--surface); border-radius: 10px; outline: 1px solid var(--edge); outline-offset: -1px; }
 .sb-card { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
 .stApp :is(.sb-card, .sb-row) a { color: inherit; text-decoration: none; }
 .stApp :is(.sb-card, .sb-row) a:hover { text-decoration: underline; }
@@ -291,7 +293,7 @@ html, body, .stApp, [data-testid="stMain"] { background: var(--ground) !importan
 [class*="st-key-del_confirm_"] button p { font-weight: 700; }
 
 /* ==== 台帳。1件1行で、フォルダを行の右端で直接変える ==== */
-.st-key-ledger { gap: 0 !important; margin: 4px 24px 20px; width: auto !important; background: var(--surface); border-radius: 10px; }
+.st-key-ledger { gap: 0 !important; margin: 4px 24px 20px; width: auto !important; background: var(--surface); border-radius: 10px; outline: 1px solid var(--edge); outline-offset: -1px; }
 [class*="st-key-row_"] {
   display: grid !important; grid-template-columns: minmax(0, 1fr) 160px 32px; gap: 0 12px !important; align-items: center !important;
   min-height: 41px; padding: 4px 12px; border-bottom: 1px solid var(--line);
@@ -317,6 +319,9 @@ html, body, .stApp, [data-testid="stMain"] { background: var(--ground) !importan
 @media (max-width: 1200px) {
   .st-key-wall { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .st-key-bar { flex-wrap: wrap !important; }
+}
+/* しおりを小さめにする幅。1200px以下のほか、1920px前後でも、そのままだと最後の1〜2枚だけが2行目に落ちるため。 */
+@media (max-width: 1200px), (min-width: 1800px) and (max-width: 2100px) {
   .st-key-cover_tabs [role="radiogroup"] { gap: 8px 5px; }
   .st-key-cover_tabs [data-baseweb="radio"] { padding: 0 19px 0 9px; }
   .st-key-cover_tabs [data-baseweb="radio"] p { font-size: 13px; gap: 5px; }
