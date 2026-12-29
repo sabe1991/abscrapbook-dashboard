@@ -327,6 +327,15 @@ html, body, .stApp, [data-testid="stMain"] { background: var(--ground) !importan
   .st-key-cover_tabs [data-baseweb="radio"] p { font-size: 13px; gap: 5px; }
   .st-key-cover_tabs [data-baseweb="radio"] strong { font-size: 11px; }
 }
+/* しおりが1行に収まる幅では、しおりの行も表紙の上段(64px)のすぐ下に固定し、絞り込みの帯をその下(+54px)にずらす。
+   フォルダが増えても2行にせず、しおりを縮めて1行を保つ(2行になると帯に重なるため)。 */
+@media (min-width: 1800px) {
+  [data-testid="stLayoutWrapper"]:has(> .st-key-cover_tabs),
+  .sb-dragging [data-testid="stLayoutWrapper"]:has(> .st-key-cover_tabs) { position: sticky; top: 64px; z-index: 30; }
+  [data-testid="stLayoutWrapper"]:has(> .st-key-bar) { top: 118px; }
+  .st-key-cover_tabs [role="radiogroup"] { flex-wrap: nowrap; }
+  .st-key-cover_tabs [data-baseweb="radio"], .st-key-cover_tabs [data-baseweb="radio"] > div:last-child { min-width: 0; overflow: hidden; }
+}
 @media (min-width: 701px) and (max-width: 1200px) {
   .st-key-bar > [data-testid="stLayoutWrapper"]:has(> .st-key-pager_top) { margin-left: auto; }
 }
@@ -1176,11 +1185,15 @@ SCROLL_TO_LIST_TOP_JS = """
       if (tries++ < 40) { parentWin.setTimeout(scrollToListTop, 50); }
       return;
     }
-    // 表紙の上段は画面上部に固定表示(sticky)される(幅の狭い画面では固定しない)。
-    // その高さのぶん手前で止めないと、一覧の先頭が隠れてしまう。
-    var cover = doc.querySelector(".st-key-cover_top");
-    var sticky = cover && parentWin.getComputedStyle(cover.parentElement).position === "sticky";
-    var offset = sticky ? cover.getBoundingClientRect().height : 0;
+    // 表紙の上段としおりの行は、画面の幅によって上部に固定表示(sticky)される。
+    // 固定されているものの高さのぶん手前で止めないと、一覧の先頭が隠れてしまう。
+    var offset = 0;
+    [".st-key-cover_top", ".st-key-cover_tabs"].forEach(function (selector) {
+      var part = doc.querySelector(selector);
+      if (part && parentWin.getComputedStyle(part.parentElement).position === "sticky") {
+        offset += part.getBoundingClientRect().height;
+      }
+    });
     // スクロールしている器はwindowではなくStreamlitの本文領域なので、
     // アンカーから遡って実際にスクロールできる祖先を探す。
     var box = anchor.parentElement;
