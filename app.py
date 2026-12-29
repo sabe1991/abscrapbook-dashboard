@@ -56,7 +56,9 @@ FOLDER_UNCLASSIFIED = "__unclassified__"
 VIEW_WALL = "壁"
 VIEW_LEDGER = "台帳"
 
-st.set_page_config(page_title="スクラップブックダッシュボード", page_icon=":material/bookmarks:", layout="wide", initial_sidebar_state="collapsed")
+# :material/...: の記号は単色でしか出ないため、拡張機能・スマホアプリと同じ絵柄の画像を使う。
+FAVICON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "favicon.png")
+st.set_page_config(page_title="スクラップブックダッシュボード", page_icon=FAVICON, layout="wide", initial_sidebar_state="collapsed")
 
 # 画面は「しおりの壁」: 上の表紙にフォルダのしおりを並べ、下に記事を4列で敷き詰める。
 # 配色はスマホアプリ(ABScrapbook の values/colors.xml・values-night/colors.xml)にそろえている。
