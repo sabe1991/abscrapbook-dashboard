@@ -8,17 +8,19 @@ from __future__ import annotations
 
 import base64
 import json
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 
 import requests
 
 API_BASE = "https://api.github.com"
+PUT_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
 class RepoConfig:
     repo: str
-    token: str
+    token: str = field(repr=False)  # エラー表示などに紛れ込まないようにする
     branch: str = "main"
 
 
@@ -45,14 +47,15 @@ def get_json(cfg: RepoConfig, path: str) -> tuple[dict | None, str | None]:
     try:
         return json.loads(content), sha
     except json.JSONDecodeError as e:
-        preview = content[:200] if content else "(空)"
-        raise RuntimeError(
-            f"{path} の中身がJSONとして読めません({e})。ファイルの中身: {preview!r}"
-        ) from e
+        raise RuntimeError(f"{path} の中身がJSONとして読めません({len(content):,}文字)") from e
 
 
 def put_json(cfg: RepoConfig, path: str, data: dict, message: str, sha: str | None = None) -> None:
-    """ファイルを作成/更新する。[sha]は更新時のみ指定する(新規作成時はNone)。"""
+    """ファイルを作成/更新する。[sha]は更新時のみ指定する(新規作成時はNone)。
+
+    ほかの端末の書き込みと重なった409や、通信の一時的な失敗は、同じファイル名のまま試し直す。
+    名前を変えて送り直すと、応答だけ届かなかった場合に同じ指示が2件できるため。
+    """
     url = f"{API_BASE}/repos/{cfg.repo}/contents/{path}"
     payload = {
         "message": message,
@@ -63,8 +66,21 @@ def put_json(cfg: RepoConfig, path: str, data: dict, message: str, sha: str | No
     }
     if sha:
         payload["sha"] = sha
-    resp = requests.put(url, headers=_headers(cfg), json=payload, timeout=20)
-    resp.raise_for_status()
+    for attempt in range(PUT_ATTEMPTS):
+        last = attempt == PUT_ATTEMPTS - 1
+        try:
+            resp = requests.put(url, headers=_headers(cfg), json=payload, timeout=(5, 15))
+        except (requests.ConnectionError, requests.Timeout):
+            if last:
+                raise
+        else:
+            # 前の試行で書けていて応答だけ届かなかったときは、同名のファイルがあるので422(shaが必要)になる。
+            if attempt and not sha and resp.status_code == 422 and "sha" in resp.text:
+                return
+            if last or resp.status_code not in (409, 500, 502, 503, 504):
+                resp.raise_for_status()
+                return
+        time.sleep(attempt + 1)
 
 
 def _headers(cfg: RepoConfig) -> dict:
