@@ -990,10 +990,20 @@ for a in arts:
 arts_by_id = {a["id"]: a for a in arts}
 folder_options = list(folder_names)
 
+# スマホのアプリの設定に合わせる。設定が書き出しに載っていない古い版では、何も隠さず「未分類」から開く
+# (未整理の記事を片付けるのが主な使い方なので)。
+hidden_folders = set(backup.get("hiddenCollectionIds", []))
+
+
+def startup_folder():
+    startup = backup.get("startup") or {"mode": "unclassified"}
+    key = {"unclassified": FOLDER_UNCLASSIFIED, "collection": startup.get("collectionId")}.get(startup["mode"], FOLDER_ALL)
+    return key if key in folder_names else FOLDER_ALL
+
 folder_counts = {k: 0 for k in folder_options}
 tag_counts: dict[str, int] = {}
 for a in arts:
-    folder_counts[FOLDER_ALL] += 1
+    folder_counts[FOLDER_ALL] += a["collectionId"] not in hidden_folders
     folder_counts[a["collectionId"] if a["collectionId"] in folder_counts else FOLDER_UNCLASSIFIED] += 1
     for t in a.get("tags", []):
         tag_counts[t] = tag_counts.get(t, 0) + 1
@@ -1025,8 +1035,7 @@ with st.container(key="cover_top", horizontal=True):
     st.radio("配色", options=["ライト", "ダーク"], key="theme_mode", horizontal=True, label_visibility="collapsed")
 
 with st.container(key="cover_tabs"):
-    # 未整理の記事を片付けるのが主な使い方なので、初回表示は「すべて」ではなく「未分類」を選ぶ。
-    keep_choice("selected_folder", FOLDER_UNCLASSIFIED, folder_options)
+    keep_choice("selected_folder", startup_folder(), folder_options)
     selected_folder = st.radio(
         "フォルダ",
         options=folder_options,
@@ -1056,8 +1065,14 @@ st.markdown('<div class="sb-list-top"></div>', unsafe_allow_html=True)
 
 # ---- 絞り込みの帯 ----
 
+# 「ふだんは出さないフォルダ」の記事も、言葉やタグで探しているときは出す(スマホのアプリと同じ)。
+searching = bool(unquote(query).split() or st.session_state.get("selected_tags"))
+
+
 def in_folder(a: dict) -> bool:
-    return selected_folder in (FOLDER_ALL, current_folder(a))
+    if selected_folder == FOLDER_ALL:
+        return searching or current_folder(a) not in hidden_folders
+    return selected_folder == current_folder(a)
 
 
 # 年・月・タグの件数は、開いているフォルダの中の数。0件の年やタグも選択肢には残し、
@@ -1208,7 +1223,7 @@ with bar:
 
 move_options = [k for k in folder_options if k != FOLDER_ALL]
 
-# 初回は未分類を開くため、検索してもほかのフォルダにある記事に気づけない。件数を添えて知らせる。
+# 1つのフォルダを開いていると、検索してもほかのフォルダにある記事に気づけない。件数を添えて知らせる。
 if len(hits) > len(visible):
     st.button(f"すべてのフォルダから探す ({len(hits):,}件)", key="search_all", on_click=search_all_folders)
 
