@@ -114,16 +114,17 @@ html:not(.sb-dragging) .st-key-cover_tabs [data-baseweb="radio"]:not(:has(input:
 .sb-dragging .st-key-cover_tabs [data-baseweb="radio"]:not(.sb-droppable) { opacity: .45; }
 .st-key-cover_tabs [data-baseweb="radio"].sb-over { background: var(--cream) !important; color: var(--on-cream) !important; }
 .sb-dragged { opacity: .4; }
-/* ドラッグ中だけ下の中央に出るゴミ箱。通知(右下)より手前に置く。 */
+/* ドラッグ中だけ下の中央に出るゴミ箱。すぐ目に入るよう最初から赤く塗り、重ねたら広げて縁取る。通知(右下)より手前に置く。 */
 .sb-trash {
-  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 1000; box-sizing: border-box; width: min(320px, calc(100vw - 32px)); height: 72px;
-  display: none; align-items: center; justify-content: center; gap: 8px; border-radius: 14px; border: 2px dashed var(--danger);
-  background: var(--float); color: var(--danger); box-shadow: var(--shadow);
-  font: 600 14px/1.3 "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif;
+  position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 1000; box-sizing: border-box; width: min(480px, calc(100vw - 48px)); height: 104px;
+  display: none; align-items: center; justify-content: center; gap: 12px; border-radius: 18px;
+  background: var(--danger); color: var(--on-danger); box-shadow: 0 0 0 3px var(--float), 0 10px 36px rgba(0,0,0,.45);
+  font: 700 20px/1.3 "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif;
 }
 .sb-dragging .sb-trash { display: flex; }
 .sb-trash > * { pointer-events: none; }
-.sb-trash.sb-over { background: var(--danger); color: var(--on-danger); border-style: solid; }
+.sb-trash svg { width: 36px; height: 36px; }
+.sb-trash.sb-over { transform: translateX(-50%) scale(1.06); box-shadow: 0 0 0 5px var(--float), 0 0 0 10px var(--danger), 0 10px 36px rgba(0,0,0,.45); }
 /* ドラッグ中にポインタへ付いてくる小さな札。ブラウザが絵として写し取るので、画面の外に置く。 */
 .sb-ghost { position: fixed; top: -200px; left: 0; padding: 24px 0 0 12px; pointer-events: none; }
 .sb-ghost-chip {
