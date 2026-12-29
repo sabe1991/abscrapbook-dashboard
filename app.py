@@ -74,14 +74,14 @@ FOLDER_UNCLASSIFIED = "__unclassified__"
 # PCで作り、まだスマホに取り込まれていないフォルダ。idが無いので名前で指す。
 FOLDER_NEW_PREFIX = "new:"
 COMMANDS_DIR = "commands"
-VIEW_WALL = "壁"
+VIEW_CARDS = "カード"
 VIEW_LEDGER = "台帳"
 
 # :material/...: の記号は単色でしか出ないため、拡張機能・スマホアプリと同じ絵柄の画像を使う。
 FAVICON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "favicon.png")
 st.set_page_config(page_title="スクラップブックダッシュボード", page_icon=FAVICON, layout="wide", initial_sidebar_state="collapsed")
 
-# 画面は「しおりの壁」: 上の表紙にフォルダのしおりを並べ、下に記事を4列で敷き詰める。
+# 上の表紙にフォルダのしおりを並べ、下に記事を4列で敷き詰める。
 # 配色はスマホアプリ(ABScrapbook の values/colors.xml・values-night/colors.xml)にそろえている。
 # ただしダークの面の色は、PCの大きな画面だとカードと背景の境目が見えないため、アプリより明るくしている。
 # カードの縁(edge)は、ライト・ダークとも背景との境目がはっきりする濃さにしている。
@@ -785,23 +785,32 @@ def current_folder(a: dict):
 
 
 def on_drag_move() -> None:
-    """drag.js が隠し入力欄に書いた「記事ID:しおりの番号:連番」の並びを読んで移動する。
+    """drag.js が隠し入力欄に書いた「記事ID:しおりの番号:連番」の並びを読んで移動する。番号が`trash`なら削除する。
 
     送信中に続けてドラッグすると、Streamlitは途中の値を飛ばして最後の値だけを渡す。そのため欄には
     直近の数件がいつも入っていて、こちらで処理済みの連番を飛ばす。
     """
     entries = st.session_state.get("drag_move", "")
     st.session_state["drag_move"] = ""
+    trashed: list[int] = []
     for entry in entries.split(","):
         try:
-            article_id, index, seq = (int(x) for x in entry.split(":"))
+            article_id, place, seq = entry.split(":")
+            article_id, seq = int(article_id), int(seq)
+            index = None if place == "trash" else int(place)
         except ValueError:
             continue
-        if seq <= st.session_state.get("_drag_seq", 0) or not 1 <= index < len(folder_options):
+        if seq <= st.session_state.get("_drag_seq", 0) or not (index is None or 1 <= index < len(folder_options)):
             continue
         # 送れなかった分も処理済みにする(失敗は通知で伝わる。次のドラッグのついでに動くと驚くため)。
         st.session_state["_drag_seq"] = seq
-        do_move([article_id], folder_options[index])
+        if index is None:
+            trashed.append(article_id)
+        else:
+            do_move([article_id], folder_options[index])
+    # 続けて捨てた分は1回にまとめ、「削除を取り消す」で全部戻せるようにする。確認は挟まない。
+    if trashed:
+        do_delete(list(dict.fromkeys(trashed)))
 
 
 def ask_delete(article_id: int) -> None:
@@ -891,6 +900,8 @@ def remember_view() -> None:
         st.query_params["view"] = "list"
     else:
         st.query_params.pop("view", None)
+    # 1ページの件数が見せ方で違うので、いま見ている先頭の記事が入るページへ移る。
+    st.session_state["page"] = page_start // ARTICLES_PER_PAGE[st.session_state["view_mode"]] + 1
 
 
 def go_to_page(target: int) -> None:
@@ -1146,12 +1157,12 @@ with bar:
         if "shuffle_seed" not in st.session_state:
             reshuffle()
         st.button("並べ直す", key="reshuffle", on_click=reshuffle)
-    # 壁=画像を眺める、台帳=1件1行で多く見渡して片付ける。選んだ方はURLに残し、
+    # カード=画像を眺める、台帳=1件1行で多く見渡して片付ける。選んだ方はURLに残し、
     # 再読み込みやブックマークでも同じ見せ方で開くようにする。
-    keep_choice("view_mode", VIEW_LEDGER if qp.get("view") == "list" else VIEW_WALL, [VIEW_WALL, VIEW_LEDGER])
+    keep_choice("view_mode", VIEW_LEDGER if qp.get("view") == "list" else VIEW_CARDS, [VIEW_CARDS, VIEW_LEDGER])
     view_mode = st.radio(
         "見せ方",
-        options=[VIEW_WALL, VIEW_LEDGER],
+        options=[VIEW_CARDS, VIEW_LEDGER],
         key="view_mode",
         horizontal=True,
         label_visibility="collapsed",
@@ -1188,7 +1199,10 @@ elif sort_order == "シャッフル":
 
 # 記事が数千件規模になると、1件ごとにポップオーバー等の重いウィジェットを持つカードを
 # 一度に全件描画すると画面が固まったようになるため、ページ送りで表示件数を区切る。
-ARTICLES_PER_PAGE = 50
+# 移動・削除のたびにも描き直すので、待たされない件数に抑える(8,000件での計測: カード200件・台帳200件で1秒を超える)。
+# 台帳は1件ごとの部品が多く重いので少なめにする。
+ARTICLES_PER_PAGE = {VIEW_CARDS: 150, VIEW_LEDGER: 100}
+per_page = ARTICLES_PER_PAGE[view_mode]
 filter_key = (
     selected_folder, tuple(sorted(selected_tags)), tuple(query_words),
     selected_year, selected_month, link_state, only_favorite, sort_order, st.session_state.get("shuffle_seed"),
@@ -1198,11 +1212,11 @@ if st.session_state.get("_filter_key") != filter_key:
     st.session_state["confirm_delete_id"] = None
     st.session_state["page"] = 1
 
-total_pages = max(1, -(-len(visible) // ARTICLES_PER_PAGE))
+total_pages = max(1, -(-len(visible) // per_page))
 page = min(max(st.session_state["page"], 1), total_pages)
 st.session_state["page"] = page
-page_start = (page - 1) * ARTICLES_PER_PAGE
-page_articles = visible[page_start : page_start + ARTICLES_PER_PAGE]
+page_start = (page - 1) * per_page
+page_articles = visible[page_start : page_start + per_page]
 
 count_text = f"{len(visible):,}件中 {page_start + 1:,}–{page_start + len(page_articles):,}件" if visible else "0件"
 count_slot.markdown(f'<div class="sb-count">{count_text}</div>', unsafe_allow_html=True)
@@ -1331,7 +1345,7 @@ def render_bulk_bar() -> None:
         )
 
 
-def render_wall() -> None:
+def render_cards() -> None:
     with st.container(key="wall"):
         for a in page_articles:
             info = enrich.get(a["url"], {})
@@ -1369,7 +1383,7 @@ if page_articles:
         render_ledger()
         render_bulk_bar()
     else:
-        render_wall()
+        render_cards()
 
 if total_pages > 1:
     render_pager("bottom")

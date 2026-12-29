@@ -114,6 +114,16 @@ html:not(.sb-dragging) .st-key-cover_tabs [data-baseweb="radio"]:not(:has(input:
 .sb-dragging .st-key-cover_tabs [data-baseweb="radio"]:not(.sb-droppable) { opacity: .45; }
 .st-key-cover_tabs [data-baseweb="radio"].sb-over { background: var(--cream) !important; color: var(--on-cream) !important; }
 .sb-dragged { opacity: .4; }
+/* ドラッグ中だけ下の中央に出るゴミ箱。通知(右下)より手前に置く。 */
+.sb-trash {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 1000; box-sizing: border-box; width: min(320px, calc(100vw - 32px)); height: 72px;
+  display: none; align-items: center; justify-content: center; gap: 8px; border-radius: 14px; border: 2px dashed var(--danger);
+  background: var(--float); color: var(--danger); box-shadow: var(--shadow);
+  font: 600 14px/1.3 "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif;
+}
+.sb-dragging .sb-trash { display: flex; }
+.sb-trash > * { pointer-events: none; }
+.sb-trash.sb-over { background: var(--danger); color: var(--on-danger); border-style: solid; }
 /* ドラッグ中にポインタへ付いてくる小さな札。ブラウザが絵として写し取るので、画面の外に置く。 */
 .sb-ghost { position: fixed; top: -200px; left: 0; padding: 24px 0 0 12px; pointer-events: none; }
 .sb-ghost-chip {
@@ -160,7 +170,7 @@ html:not(.sb-dragging) .st-key-cover_tabs [data-baseweb="radio"]:not(:has(input:
 [data-testid="stToast"] { background: var(--float) !important; color: var(--ink) !important; box-shadow: var(--shadow); }
 [data-testid="stToast"] * { color: inherit !important; }
 
-/* ==== 記事の壁。1段86pxの格子に、題名だけ=1段・説明あり=2段・画像あり=3段で詰める ==== */
+/* ==== 記事のカード。1段86pxの格子に、題名だけ=1段・説明あり=2段・画像あり=3段で詰める ==== */
 .st-key-wall { display: grid !important; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: 86px; grid-auto-flow: dense; gap: 10px !important; padding: 4px 24px 20px; }
 .st-key-wall > :has(> [class*="st-key-card2_"]) { grid-row: span 2; }
 .st-key-wall > :has(> [class*="st-key-card3_"]) { grid-row: span 3; }

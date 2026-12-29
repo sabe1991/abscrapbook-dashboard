@@ -1,6 +1,6 @@
-// 記事のカード(行)を上のしおりへドラッグして移動する。Streamlitにはドラッグの部品が無いため、
+// 記事のカード(行)を上のしおりへドラッグして移動し、下のゴミ箱へドラッグして削除する。Streamlitにはドラッグの部品が無いため、
 // 親ドキュメントで操作を受け取り、結果を隠し入力欄(drag_move)に書き込んでPython側へ渡す。
-// 書き込み用トークンはブラウザに渡らず、送信はいつもどおりサーバー側のdo_moveが行う。
+// 書き込み用トークンはブラウザに渡らず、送信はいつもどおりサーバー側のdo_move・do_deleteが行う。
 // iframeが作り直されたときに二重に反応しないよう、前回の登録を外してから付け直す。
 (function () {
   var win = window.parent, doc = win.document, root = doc.documentElement;
@@ -24,7 +24,13 @@
         e.clientY >= b.top - m && e.clientY <= b.bottom + m;
     })[0] || null;
   }
-  function mark(tab) { tabs().forEach(function (t) { t.classList.toggle('sb-over', t === tab); }); }
+  // ゴミ箱はドラッグ中だけ画面の下に出す(theme.css)。しおりと離し、移動のつもりで消さないようにする。
+  var trash = doc.createElement('div');
+  trash.className = 'sb-trash'; trash.setAttribute('aria-hidden', 'true');
+  trash.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg><span>ゴミ箱</span>';
+  doc.body.appendChild(trash);
+  function targetAt(e) { return closest(e.target, '.sb-trash') || tabAt(e); }
+  function mark(target) { tabs().concat(trash).forEach(function (t) { t.classList.toggle('sb-over', t === target); }); }
   function articleId(el) { var m = /st-key-(?:card\d|row)_(\d+)/.exec(el.className); return m && m[1]; }
   function makeGhost(el) {
     var wrap = doc.createElement('div'), chip = doc.createElement('div'), name = doc.createElement('span');
@@ -67,27 +73,27 @@
   }
   function onOver(e) {
     if (!item) { return; }
-    var tab = tabAt(e); mark(tab);
-    if (tab) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }
+    var target = targetAt(e); mark(target);
+    if (target) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }
   }
   function finish() {
     if (ghost) { ghost.remove(); ghost = null; }
     root.classList.remove('sb-dragging');
     if (item) { item.classList.remove('sb-dragged'); item.draggable = false; }
-    tabs().forEach(function (t) { t.classList.remove('sb-over', 'sb-droppable'); });
+    tabs().concat(trash).forEach(function (t) { t.classList.remove('sb-over', 'sb-droppable'); });
     item = null;
   }
   function onDrop(e) {
     if (!item) { return; }
-    var tab = tabAt(e), id = articleId(item), index = tabs().indexOf(tab);
-    if (tab) { e.preventDefault(); }
+    var target = targetAt(e), id = articleId(item), place = target === trash ? 'trash' : tabs().indexOf(target);
+    if (target) { e.preventDefault(); }
     finish();
     var input = doc.querySelector('.st-key-drag_move input');
-    if (!tab || !input) { return; }
+    if (!target || !input) { return; }
     // 送信中に続けて落とすと、途中の値はPython側へ届かない。直近30秒の分をまとめて書き、処理済みは向こうで飛ばす。
     seq = Math.max(seq + 1, Date.now());
     var drops = (win.__sbDrops || []).filter(function (d) { return d.seq > Date.now() - 30000; });
-    drops.push({ seq: seq, text: id + ':' + index + ':' + seq });
+    drops.push({ seq: seq, text: id + ':' + place + ':' + seq });
     win.__sbDrops = drops;
     // Reactに変更として気づかせるため、標準のsetterで書いてからinputイベントを送る。
     Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value').set.call(input, drops.map(function (d) { return d.text; }).join(','));
@@ -97,5 +103,5 @@
   }
   var events = [['pointerdown', onDown], ['dragstart', onStart], ['dragover', onOver], ['drop', onDrop], ['dragend', finish]];
   events.forEach(function (x) { doc.addEventListener(x[0], x[1], true); });
-  win.__sbDragCleanup = function () { finish(); events.forEach(function (x) { doc.removeEventListener(x[0], x[1], true); }); };
+  win.__sbDragCleanup = function () { finish(); trash.remove(); events.forEach(function (x) { doc.removeEventListener(x[0], x[1], true); }); };
 })();
