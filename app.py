@@ -69,8 +69,8 @@ st.set_page_config(page_title="スクラップブックダッシュボード", p
 
 # 画面は「しおりの壁」: 上の表紙にフォルダのしおりを並べ、下に記事を4列で敷き詰める。
 # 配色はスマホアプリ(ABScrapbook の values/colors.xml・values-night/colors.xml)にそろえている。
-# ただしダークの面の色は、PCの大きな画面だとカードと背景の境目が見えないため、アプリより明るくし、
-# カードの縁(edge)も付けている。
+# ただしダークの面の色は、PCの大きな画面だとカードと背景の境目が見えないため、アプリより明るくしている。
+# カードの縁(edge)は、ライト・ダークとも背景との境目がはっきりする濃さにしている。
 # 選択中を示すのは橙の塗り(sel)だけにし、ほかの用途に使わない。
 PALETTE = {
     "light": {
@@ -78,7 +78,7 @@ PALETTE = {
         "cover-field": "rgba(58,14,10,.42)", "cream": "#FFF6E4", "on-cream": "#5C1F1C",
         "sel": "#F0A877", "on-sel": "#4A1C0C",
         "ground": "#F8EEE5", "surface": "#FFFFFF", "field": "#F8EEE5", "float": "#FFFBF7",
-        "ink": "#241815", "ink-2": "#6B5A52", "line": "#E3D3C7", "edge": "transparent", "outline": "#8F7A6E", "icon-bg": "transparent",
+        "ink": "#241815", "ink-2": "#6B5A52", "line": "#E3D3C7", "edge": "#CDB6A7", "outline": "#8F7A6E", "icon-bg": "transparent",
         "primary": "#8A3A2E", "danger": "#A8001F", "on-danger": "#FFFFFF",
         "shadow": "0 6px 24px rgba(58,14,10,.22)", "scheme": "light",
     },
